@@ -20,6 +20,7 @@ docs/                Hela spelets webbklient
   index.html
   style.css
   game.js           Ren spellogik (dygnsgräns, pusselval, SMA, R) — testad
+  storage.js        Migrering och synkroniserat sparande mellan flikar
   app.js            DOM, chart, spelflöde, leaderboard
   config.js
   vendor/           Plotly, självhostad (inget CDN)
@@ -61,8 +62,10 @@ python3 -m http.server 8137
 # öppna http://localhost:8137
 ```
 
-Övningsläge (påverkar inte streak): `http://localhost:8137/?p=42` laddar pussel 42.
-Nås också från knappen "Träna på ett slumpat chart" i dagssummeringen.
+Välj **Prova en övningsrunda** före dagens första beslut eller träna från
+dagssummeringen. Slumpningen hoppar över dagens fem diagram. Efter facit kan du
+välja ett nytt diagram eller prova ett annat beslut på samma diagram.
+En direktlänk som `http://localhost:8137/?p=42` öppnar övningspussel 42.
 
 ### Installera som app
 
@@ -81,21 +84,26 @@ Tangentbord: <kbd>L</kbd> long, <kbd>S</kbd> short, <kbd>A</kbd> avstå,
 <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> stop 2/5/8 %, mellanslag hoppar över
 utspelningen, <kbd>Enter</kbd> går vidare.
 
-## Bygga om pusslen
+## Bygga och kontrollera nästa pusselbank
 
 ```bash
 python3 -m venv venv
 ./venv/bin/pip install -r pipeline/requirements.txt
 cd pipeline
 ../venv/bin/python fetch_data.py      # laddar ner rådata → rawdata-bundle.pkl
-../venv/bin/python build_puzzles.py   # skriver 1825 JSON till docs/puzzles/
+../venv/bin/python build_puzzles.py --output ../puzzles-next
+python3 build_puzzles.py --check ../puzzles-next
 ```
 
-Deterministiskt: samma rådata ger alltid samma 1825 pussel (seed 42).
+Samma rådata och publiceringshistorik ger samma urval (seed 42).
 Generatorns mål är 750 long / 450 short / 625 avstå. Det publicerade setet är
 751 long / 449 short / 625 neutral efter att pussel 1480 korrigerades från ett
-felaktigt short-facit till long. Nästa generation förbjuder dessutom överlapp
-mellan 70-dagarsfönster från samma ticker.
+felaktigt short-facit till long. Generatorn utesluter hela perioden från första
+synliga dagen till sista utfallsdagen för varje tidigare pussel i samma ticker.
+Den läser `docs/puzzles` och versionskatalogerna `docs/puzzles-vN` automatiskt.
+Ange ytterligare arkiv med `--published SÖKVÄG`, en gång per arkiv. Samma
+kontroll körs på de färdigskrivna filerna före katalogbytet och med `--check`.
+Två intervall som delar en enda handelsdag räknas som överlapp.
 
 **Publicerade pussel är oföränderliga.** Caddy cachar `/puzzles/*` i ett år som
 `immutable` och service workern använder cache-first för samma filer. Ändrar du
@@ -115,7 +123,8 @@ URL:en blir ny. `repair_splits.py --apply` vägrar annars utan
 - **Dygnet bryts vid midnatt i Europe/Stockholm**, inte i enhetens lokala tid.
   Annars skulle spelare i olika tidszoner få olika pussel samma dag och
   leaderboardens "idag" blanda ihop kalenderdygn. Servern räknar dagen på
-  samma sätt och avvisar inskick för dagar som inte inträffat än.
+  samma sätt och avvisar inskick för dagar som inte inträffat än. En flik
+  som passerar midnatt visar en länk till den nya speldagen.
 - **Innehållet räcker 365 dagar.** Från 2027-07-05 börjar pusslen om från
   början i samma ordning, och spelet visar en notis om det. Bygg ut i god tid.
 - **Anonymisering**: priser indexeras så sista synliga close = 100, volym så
@@ -128,15 +137,19 @@ URL:en blir ny. `repair_splits.py --apply` vägrar annars utan
   utan cap ger ett 2 %-stopp på GME-squeezen 2021-02-23 +224,5R, och ett gap
   ned genom stoppen -31,2R. Capen är symmetrisk och klipper bara svansen —
   3,1 % av alla kombinationer ligger över +10R, 0,19 % under -10R.
-- **Poäng & streak**: lagras i localStorage. Dagens poäng = summan av de fem
-  rundornas R. Dag med totalt R ≥ 0 förlänger streaken, förlust eller missad
+- **Poäng och streak** sparas lokalt. Varje beslut sparas en gång per dag och
+  rundnummer även när flera flikar spelar samtidigt. Dagens poäng summeras i
+  hundradelar av R. En dag med totalt R ≥ 0 förlänger streaken, förlust eller missad
   dag nollar den. Σ i headern är ackumulerad R över alla spelade dagar.
 - **Statistik** (📊 i headern): spelade dagar, andel positiva dagar, snitt-R
   per dag, bästa dag, längsta streak och träffprocent per riktning. Siffrorna
   aggregeras i `state.stats` när en dag spelats klart, eftersom `state.days`
   bara behåller de 30 senaste dagarna.
-- **Rundhistorik**: dagssummeringen listar de fem rundorna med ticker, år,
-  val och R — så att emoji-raden går att lära sig något av.
+- **Facit och jämförelse.** En diamant i diagrammet markerar utgångskursen.
+  Facit förklarar vilken dag positionen stängdes och hur priset gav rundans R.
+  Dagssummeringen visar de fem rundorna och skillnaden mot att välja Long med
+  5 % stopp i varje runda. Jämförelsen sparas tillsammans med nya rundor så
+  att den också går att läsa offline.
 
 ## Leaderboard
 

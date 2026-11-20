@@ -31,6 +31,11 @@
     return Math.max(-MAX_R, Math.min(MAX_R, r));
   }
 
+  // En runda sparas i hundradels R. Summera i heltal även för äldre sparningar.
+  const centsR = (r) => Math.round(r * 100);
+  const dayR = (day) => day.rounds.reduce((sum, round) => sum + centsR(round.r), 0) / 100;
+  const addR = (a, b) => (centsR(a) + centsR(b)) / 100;
+
   // Dygnet bryts vid midnatt i Europe/Stockholm — ALDRIG i enhetens lokala tid.
   // Annars får spelare i olika tidszoner olika pussel samma dag, och
   // leaderboardens "idag" blandar ihop kalenderdygn.
@@ -106,22 +111,21 @@
     if (!["long", "short", "pass"].includes(choice)) throw new Error("Ogiltigt val");
     if (!Number.isFinite(stopPct) || stopPct <= 0) throw new Error("Ogiltig stop-nivå");
     if (choice === "pass") return { r: 0, stopped: false };
-    const risk = stopPct;
-    const stopLevel = choice === "long" ? ENTRY - risk : ENTRY + risk;
-
+    const sign = choice === "long" ? 1 : -1;
+    const stopLevel = ENTRY - sign * stopPct;
+    const exit = (index, price, reason) => {
+      const rawR = sign * (price - ENTRY) / stopPct;
+      return { r: capR(rawR), rawR, stopped: reason !== "close",
+        exitIndex: index, exitPrice: price, reason };
+    };
     for (let i = puzzle.visible; i < puzzle.o.length; i++) {
-      if (choice === "long" && puzzle.o[i] <= stopLevel)
-        return { r: capR((puzzle.o[i] - ENTRY) / risk), stopped: true };
-      if (choice === "long" && puzzle.l[i] <= stopLevel)
-        return { r: -1, stopped: true };
-      if (choice === "short" && puzzle.o[i] >= stopLevel)
-        return { r: capR((ENTRY - puzzle.o[i]) / risk), stopped: true };
-      if (choice === "short" && puzzle.h[i] >= stopLevel)
-        return { r: -1, stopped: true };
+      const open = puzzle.o[i];
+      if (choice === "long" ? open < stopLevel : open > stopLevel) return exit(i, open, "gap");
+      if (choice === "long" ? puzzle.l[i] <= stopLevel : puzzle.h[i] >= stopLevel)
+        return exit(i, stopLevel, "stop");
     }
-    const finalClose = puzzle.c[puzzle.c.length - 1];
-    const r = choice === "long" ? (finalClose - ENTRY) / risk : (ENTRY - finalClose) / risk;
-    return { r: capR(r), stopped: false };
+    const last = puzzle.c.length - 1;
+    return exit(last, puzzle.c[last], "close");
   }
 
   // --- Statistik ---------------------------------------------------------
@@ -149,9 +153,9 @@
   // och totalR/days fel, eftersom bortstädade dagar finns i den ena men inte
   // den andra.
   function recordDay(stats, rounds, streak) {
-    const total = rounds.reduce((sum, round) => sum + round.r, 0);
+    const total = dayR({ rounds });
     stats.days += 1;
-    stats.sumR = Math.round((stats.sumR + total) * 100) / 100;
+    stats.sumR = addR(stats.sumR, total);
     if (total >= 0) stats.positiveDays += 1;
     if (stats.bestDay === null || total > stats.bestDay) stats.bestDay = total;
     stats.maxStreak = Math.max(stats.maxStreak, streak || 0);
@@ -160,7 +164,7 @@
       const choice = stats.choices[round.choice];
       if (!choice) continue;                     // okänt val i gammal data
       choice.n += 1;
-      choice.sumR = Math.round((choice.sumR + round.r) * 100) / 100;
+      choice.sumR = addR(choice.sumR, round.r);
       if (round.r > 0) choice.wins += 1;
     }
     return stats;
@@ -179,6 +183,43 @@
       }
     }
     return stats;
+  }
+
+  // v3 kan ha bokfört exakt noll som en förlust. Rätta de dagar som fortfarande
+  // finns kvar och behåll livstidsvärden som inte går att härleda ur historiken.
+  function repairZeroDays(state) {
+    let repaired = 0, streak = 0, previous = null;
+    for (const number of Object.keys(state.days).map(Number).sort((a, b) => a - b)) {
+      const day = state.days[number];
+      if (day.rounds.length !== ROUNDS) continue;
+      const total = dayR(day);
+      if (total === 0 && day.rounds.reduce((sum, round) => sum + round.r, 0) < 0) repaired++;
+      streak = total >= 0 ? (previous === number - 1 ? streak : 0) + 1 : 0;
+      previous = number;
+      if (repaired) {
+        state.stats.maxStreak = Math.max(state.stats.maxStreak, streak);
+        if (state.lastPlayedDay === number - 1) state.streak = Math.max(state.streak, streak);
+      }
+    }
+    state.stats.positiveDays = Math.min(state.stats.days, state.stats.positiveDays + repaired);
+    if (state.stats.bestDay !== null) state.stats.bestDay = centsR(state.stats.bestDay) / 100;
+  }
+
+  // Anropas på det senast lästa tillståndet medan fliken äger skrivlåset.
+  function recordRound(state, dayIndex, index, round) {
+    const number = dayIndex + 1;
+    const day = state.days[number] || { rounds: [] };
+    if (index !== day.rounds.length || index >= ROUNDS) return false;
+    state.days[number] = day;
+    day.rounds.push(round);
+    if (day.rounds.length === ROUNDS) {
+      const total = dayR(day);
+      state.totalR = addR(state.totalR, total);
+      state.streak = total >= 0 ? (state.lastPlayedDay === dayIndex - 1 ? state.streak : 0) + 1 : 0;
+      state.lastPlayedDay = dayIndex;
+      recordDay(state.stats, day.rounds, state.streak);
+    }
+    return true;
   }
 
   // Härledda tal för statistikpanelen. Håller divisionerna på ett ställe så att
@@ -265,7 +306,7 @@
     EPOCH_DAYS, ROUNDS, TOTAL_PUZZLES, DAYS_OF_CONTENT, ENTRY, MAX_R,
     PUZZLE_VERSION,
     stockholmDayIndex, puzzleFileIndex, puzzleUrl, validatePuzzle, sma, computeR,
-    emptyStats, recordDay, statsFromDays, statsSummary, visibleStreak,
+    centsR, dayR, addR, emptyStats, recordDay, recordRound, repairZeroDays, statsFromDays, statsSummary, visibleStreak,
     sanitizeStoredState,
   };
 

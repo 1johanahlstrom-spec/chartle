@@ -1,14 +1,15 @@
 // Cacheversionen MÅSTE matcha ?v= i index.html. tests/test_contract.py vaktar
 // att de inte glider isär — en glömd bump är annars osynlig tills någon kör
 // gammal kod mot ett nytt API.
-const CACHE = "chartle-v9";
+const CACHE = "chartle-v10";
 const APP_SHELL = [
   "./",
-  "style.css?v=9",
-  "config.js?v=9",
-  "game.js?v=9",
-  "app.js?v=9",
-  "pwa.js?v=9",
+  "style.css?v=10",
+  "config.js?v=10",
+  "game.js?v=10",
+  "storage.js?v=10",
+  "app.js?v=10",
+  "pwa.js?v=10",
   "favicon.svg",
   "icon-192.png",
   "icon-512.png",

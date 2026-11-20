@@ -5,20 +5,20 @@ Priser normaliseras så att sista synliga close (entry) = 100.
 Volym normaliseras så att högsta synliga volym = 100.
 Facit (ticker, datum, kategori) base64-kodas i "meta" — lätt obfuskering, som Wordle.
 
-Deterministiskt: samma indata ger alltid samma 1825 pussel (seed 42). Notera att
-"samma indata" betyder samma rawdatapaket — ny rådata ger en ny ordning. Skriptet
+Samma rådatapaket och publicerade perioder ger samma 1825 pussel (seed 42). Skriptet
 vägrar därför skriva över ett befintligt pusselset utan CHARTLE_ALLOW_REBUILD=1.
 """
 
+import argparse
 import base64
 import json
 import os
 import random
-import shutil
 import sys
+import tempfile
 from pathlib import Path
 
-import pandas as pd
+from puzzle_windows import conflict, published_windows, verify_export
 
 HERE = Path(__file__).resolve().parent      # skriptet ska gå att köra var ifrån som helst
 ROOT = HERE.parent
@@ -37,7 +37,29 @@ MAX_GAP_DAYS = 10     # max kalenderdagar mellan två handelsdagar (helger + hel
 MAX_PER_YEAR = {"long": 40, "short": 30, "neutral": 40}
 TARGETS = {"long": 750, "short": 450, "neutral": 625}  # 1825 = 5 pussel/dag i 365 dagar
 
-outdir = ROOT / "docs" / "puzzles"
+parser = argparse.ArgumentParser(description="Bygg eller kontrollera en pusselbank.")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--output", type=Path, help="katalog för den nya banken")
+mode.add_argument("--check", type=Path, help="kontrollera en export utan att bygga eller skriva")
+parser.add_argument("--published", type=Path, action="append", default=[],
+                    help="ytterligare publicerad bank, kan anges flera gånger")
+args = parser.parse_args()
+docs = ROOT / "docs"
+current = docs / "puzzles"
+outdir = (args.output or current).resolve()
+prior = [current] if current.exists() or args.check or outdir != current else []
+prior.extend(sorted(path for path in docs.glob("puzzles-v[0-9]*") if path.is_dir()))
+prior.extend(path.resolve() for path in args.published)
+if args.check:
+    try:
+        target = args.check.resolve()
+        # Om filerna redan lagts i docs/ är de kandidater, inte sin egen historik.
+        history = published_windows(path for path in prior if path != target)
+        count = verify_export(target, history)
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))
+    print(f"{count} pussel kontrollerade utan överlapp.")
+    sys.exit(0)
 
 # Att bygga om numrerar om ALLA pussel: shuffle(seed=42) är bara deterministisk
 # givet exakt samma kandidatlista, och den beror på rådatapaketet. Ny rådata ger
@@ -47,11 +69,19 @@ existing = sorted(outdir.glob("*.json")) if outdir.exists() else []
 if existing and os.environ.get("CHARTLE_ALLOW_REBUILD") != "1":
     sys.exit(
         f"AVBRYTER: {len(existing)} pussel finns redan i {outdir}.\n"
+        "Bygg nästa serie med --output till en ny katalog.\n"
         "En ombyggnad numrerar om alla pussel och bryter epoken för spelare\n"
         "som redan börjat. Tagga nuvarande set först (git tag puzzles-v1),\n"
         "bumpa PUZZLE_VERSION i docs/game.js och kör sedan om med\n"
         "CHARTLE_ALLOW_REBUILD=1 om du verkligen menar det."
     )
+
+try:
+    history = published_windows(path for path in prior if path != outdir or existing)
+except (OSError, ValueError) as error:
+    sys.exit(str(error))
+
+import pandas as pd  # kontroll av exporter kräver bara standardbiblioteket
 
 bundle_path = HERE / "rawdata-bundle.pkl"
 if bundle_path.exists():
@@ -74,6 +104,9 @@ for ticker in tickers:
     o, h, l, c, v = (df[col].to_numpy() for col in ["Open", "High", "Low", "Close", "Volume"])
 
     for i in range(0, len(df) - WINDOW + 1, STRIDE):
+        start, end = dates[i].date(), dates[i + WINDOW - 1].date()
+        if conflict(history, ticker, start, end) is not None:
+            continue
         vis_h, vis_l = h[i:i + VISIBLE], l[i:i + VISIBLE]
         entry = c[i + VISIBLE - 1]
         final = c[i + WINDOW - 1]
@@ -121,9 +154,9 @@ for ticker in tickers:
         candidates.append({
             "ticker": ticker, "i": i, "label": label, "quality": quality,
             "year": dates[i + VISIBLE - 1].year,
-            "start": str(dates[i].date()),
+            "start": str(start),
             "decision": str(dates[i + VISIBLE - 1].date()),
-            "end": str(dates[i + WINDOW - 1].date()),
+            "end": str(end),
             "fwd_ret": round(fwd_ret * 100, 1),
             "entry_price": round(float(entry), 2),
         })
@@ -171,53 +204,57 @@ random.Random(42).shuffle(chosen)
 # Skriv till en staging-katalog och byt in den först när ALLT lyckats. Att
 # radera docs/puzzles/ innan skrivningen skulle lämna en halvtom katalog som
 # Caddy serverar direkt om loopen kraschar.
-staging = outdir.parent / "puzzles.new"
-shutil.rmtree(staging, ignore_errors=True)
-staging.mkdir(parents=True)
+outdir.parent.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix=f".{outdir.name}-", dir=outdir.parent) as scratch:
+    staging = Path(scratch) / "new"
+    staging.mkdir()
+    for idx, cand in enumerate(chosen):
+        ticker, i = cand["ticker"], cand["i"]
+        df = data[ticker].dropna(how="all")
+        df = df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+        w = df.iloc[i:i + WINDOW]
+        entry = float(w["Close"].iloc[VISIBLE - 1])
+        vmax = float(w["Volume"].iloc[:VISIBLE].max())
 
-for idx, cand in enumerate(chosen):
-    ticker, i = cand["ticker"], cand["i"]
-    df = data[ticker].dropna(how="all")
-    df = df[["Open", "High", "Low", "Close", "Volume"]].dropna()
-    w = df.iloc[i:i + WINDOW]
-    entry = float(w["Close"].iloc[VISIBLE - 1])
-    vmax = float(w["Volume"].iloc[:VISIBLE].max())
+        def norm(col):
+            return [round(float(x) / entry * 100, 2) for x in w[col]]
 
-    def norm(col):
-        return [round(float(x) / entry * 100, 2) for x in w[col]]
+        meta = {
+            "ticker": ticker,
+            "category": ticker_cat[ticker],
+            "start": cand["start"],
+            "decision": cand["decision"],
+            "end": cand["end"],
+            "entryPrice": cand["entry_price"],
+            "fwdRetPct": cand["fwd_ret"],
+            "answer": cand["label"],
+        }
+        puzzle = {
+            "id": idx,
+            "visible": VISIBLE,
+            "o": norm("Open"), "h": norm("High"), "l": norm("Low"), "c": norm("Close"),
+            "v": [round(float(x) / vmax * 100, 2) for x in w["Volume"]],
+            "meta": base64.b64encode(json.dumps(meta).encode()).decode(),
+        }
+        (staging / f"{idx}.json").write_text(json.dumps(puzzle, separators=(",", ":")))
 
-    meta = {
-        "ticker": ticker,
-        "category": ticker_cat[ticker],
-        "start": cand["start"],
-        "decision": cand["decision"],
-        "end": cand["end"],
-        "entryPrice": cand["entry_price"],
-        "fwdRetPct": cand["fwd_ret"],
-        "answer": cand["label"],
-    }
-    puzzle = {
-        "id": idx,
-        "visible": VISIBLE,
-        "o": norm("Open"), "h": norm("High"), "l": norm("Low"), "c": norm("Close"),
-        "v": [round(float(x) / vmax * 100, 2) for x in w["Volume"]],
-        "meta": base64.b64encode(json.dumps(meta).encode()).decode(),
-    }
-    (staging / f"{idx}.json").write_text(json.dumps(puzzle, separators=(",", ":")))
+    try:
+        verify_export(staging, history)
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))
 
-# Behåll det gamla settet tills det nya är färdigskrivet och återställ det om
-# namnbytet misslyckas. Då finns alltid minst ett komplett set kvar på disk.
-old = outdir.parent / "puzzles.old"
-shutil.rmtree(old, ignore_errors=True)
-if outdir.exists():
-    outdir.rename(old)
-try:
-    staging.rename(outdir)
-except Exception:
-    if old.exists() and not outdir.exists():
-        old.rename(outdir)
-    raise
-shutil.rmtree(old, ignore_errors=True)
+    old = Path(scratch) / "old"
+    if outdir.exists():
+        contents = set(outdir.iterdir())
+        if contents != set(existing):
+            sys.exit(f"AVBRYTER: utmatningskatalogen har annat innehåll eller ändrades under bygget: {outdir}")
+        outdir.rename(old)
+    try:
+        staging.rename(outdir)
+    except OSError:
+        if old.exists() and not outdir.exists():
+            old.rename(outdir)
+        raise
 
 sizes = sum(f.stat().st_size for f in outdir.glob("*.json"))
 print(f"\nSkrev {len(chosen)} pussel till {outdir} ({sizes // 1024} KB totalt)")

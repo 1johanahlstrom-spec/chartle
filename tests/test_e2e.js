@@ -8,7 +8,7 @@
 // Kollar det som bara syns i en browser: att CSP:n inte blockerar Plotly,
 // att charten faktiskt ritas, att omladdning inte ger en ny gissning, att
 // ett trasigt pussel ger felmeddelande i stället för vit ruta, att
-// mobilvyn inte scrollar i sidled, och att schemamigreringen v2 → v3 av
+// mobilvyn inte scrollar i sidled, och att schemamigreringen v2 → v4 av
 // riktig localStorage ger rätt statistik.
 const puppeteer = require("puppeteer");
 
@@ -79,7 +79,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     facit: document.querySelector("#result-facit").textContent,
     candles: document.querySelectorAll("#chart .cartesianlayer .trace path.box").length,
     next: document.querySelector("#btn-next").textContent,
-    stored: JSON.parse(localStorage.getItem("chartle")),
+    stored: JSON.parse(localStorage.getItem("chartle-v4")),
   }));
   log("\n2. Efter runda 1:", round1.score, "|", round1.next);
   log("   facit:", round1.facit.slice(0, 110));
@@ -93,8 +93,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await page.reload({ waitUntil: "networkidle0" });
   const afterReload = await page.evaluate(() => ({
     roundNo: document.querySelector("#round-no").textContent,
-    rounds: JSON.parse(localStorage.getItem("chartle")).days[
-      Object.keys(JSON.parse(localStorage.getItem("chartle")).days)[0]].rounds.length,
+    rounds: JSON.parse(localStorage.getItem("chartle-v4")).days[
+      Object.keys(JSON.parse(localStorage.getItem("chartle-v4")).days)[0]].rounds.length,
     controlsVisible: !document.querySelector("#controls").classList.contains("hidden"),
   }));
   log("\n3. Efter omladdning: runda", afterReload.roundNo, "| sparade rundor:", afterReload.rounds);
@@ -114,7 +114,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     emoji: document.querySelector("#summary-emoji").textContent,
     total: document.querySelector("#summary-r").textContent,
     lbVisible: !!document.querySelector("#lb-list"),
-    state: JSON.parse(localStorage.getItem("chartle")),
+    state: JSON.parse(localStorage.getItem("chartle-v4")),
     // Rundhistoriken: en rad per spelad runda, med ticker och R.
     history: [...document.querySelectorAll("#round-history tr")].map((tr) =>
       [...tr.querySelectorAll("td")].map((td) => td.textContent)),
@@ -147,7 +147,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   });
 
   // ---- 4c. Statistikpanelen ----
-  if (summary.state.v !== 3) problems.push(`state.v är ${summary.state.v}, väntade 3`);
+  if (summary.state.v !== 4) problems.push(`state.v är ${summary.state.v}, väntade 4`);
   await page.click("#btn-stats");
   await page.waitForSelector("#stats-backdrop:not(.hidden)", { timeout: 5000 });
   const stats = await page.evaluate(() => ({
@@ -159,7 +159,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       [...tr.querySelectorAll("td")].map((td) => td.textContent)),
     note: document.querySelector("#stats-note").textContent,
     emptyHidden: document.querySelector("#stats-empty").classList.contains("hidden"),
-    stored: JSON.parse(localStorage.getItem("chartle")).stats,
+    stored: JSON.parse(localStorage.getItem("chartle-v4")).stats,
   }));
   log("\n4c. Statistik:", JSON.stringify(stats.tiles), "|", stats.note);
   stats.choiceRows.forEach((row) => log("     " + row.join("  ")));
@@ -189,13 +189,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // Körs i övningsläge så att dagens sparade resultat inte påverkas. Pussel
   // 1246 är GME-squeezen 2021-02-23 (+449 % på tio dagar) — samma pussel som
   // avslöjade att serverns gamla MAX_DAY_R på 40 avvisade ärliga resultat.
-  const kb = await browser.newPage();
+  const kb = await (await browser.createBrowserContext()).newPage();
   watch(kb, "tangentbord");
-  // localStorage delas mellan alla sidor på samma origin — utan en rensning
-  // här ser övningsläget dagen som huvudsidan redan spelat, och kontrollen
-  // "övningsläget sparar inget" blir meningslös.
-  await kb.goto(`${BASE}/?p=1246`, { waitUntil: "domcontentloaded" });
-  await kb.evaluate(() => localStorage.clear());
   await kb.goto(`${BASE}/?p=1246`, { waitUntil: "networkidle0" });
   await sleep(600);
   const practiceUi = await kb.evaluate(() => ({
@@ -221,7 +216,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const afterSkip = await kb.evaluate(() => ({
     score: document.querySelector("#result-score").textContent,
     candles: document.querySelectorAll("#chart .cartesianlayer .trace path.box").length,
-    stored: localStorage.getItem("chartle"),
+    stored: localStorage.getItem("chartle-v4"),
   }));
   log("   long via tangent, skip efter", skipped, "ms →", afterSkip.score);
   log("   candles efter skip:", afterSkip.candles);
@@ -290,11 +285,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   if (junkOk !== 60) problems.push(`?p=abc ritade ${junkOk} candles`);
 
   // ---- 8. Mobil ----
-  const mob = await browser.newPage();
+  const mob = await (await browser.createBrowserContext()).newPage();
   watch(mob, "mobil");
   await mob.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
-  await mob.goto(BASE, { waitUntil: "domcontentloaded" });
-  await mob.evaluate(() => localStorage.clear());
   await mob.goto(BASE, { waitUntil: "networkidle0" });
   await sleep(600);
   const mobile = await mob.evaluate(() => {
@@ -314,14 +307,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await page.screenshot({ path: "desktop.png", fullPage: true });
   }
 
-  // ---- 9. Migrering v2 → v3 av befintligt localStorage ----
-  // Måste köras i browsern: migreringen ligger i app.js modulnivå och beror på
-  // att den körs FÖRE pruneDays. Ett enhetstest av statsFromDays fångar inte
-  // ordningen.
-  const mig = await browser.newPage();
+  // ---- 9. Migrering v2 → v4 av befintligt localStorage ----
+  // Prova importen av den gamla nyckeln innan den uppgraderade appen hinner
+  // skapa en ny sparning. Statistik ska beräknas före städningen av gamla dagar.
+  const mig = await (await browser.createBrowserContext()).newPage();
   watch(mig, "migrering");
-  await mig.goto(BASE, { waitUntil: "domcontentloaded" });
-  await mig.evaluate(() => {
+  await mig.evaluateOnNewDocument(() => {
     const round = (choice, r) => ({ choice, stopPct: 5, r, stopped: false });
     localStorage.setItem("chartle", JSON.stringify({
       v: 2, totalR: 12.5, streak: 3, lastPlayedDay: 1,
@@ -337,9 +328,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   });
   await mig.goto(BASE, { waitUntil: "networkidle0" });
   await sleep(600);
-  const migrated = await mig.evaluate(() => JSON.parse(localStorage.getItem("chartle")));
-  log("\n9. Migrering v2 → v3:", JSON.stringify(migrated.stats));
-  if (migrated.v !== 3) problems.push(`Migreringen gav v=${migrated.v}, väntade 3`);
+  const migrated = await mig.evaluate(() => JSON.parse(localStorage.getItem("chartle-v4")));
+  log("\n9. Migrering v2 → v4:", JSON.stringify(migrated.stats));
+  if (migrated.v !== 4) problems.push(`Migreringen gav v=${migrated.v}, väntade 4`);
   if (migrated.stats.days !== 1)
     problems.push(`Migreringen räknade ${migrated.stats.days} dagar, väntade 1 (halvspelad dag ska hoppas över)`);
   if (migrated.stats.sumR !== 5) problems.push(`stats.sumR är ${migrated.stats.sumR}, väntade 5`);
@@ -362,16 +353,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // ---- 10. Färdigspelad dag utan nät: summeringen måste ändå visas ----
   // Det lokala resultatet finns redan i localStorage. Att sista pusslet inte
   // går att hämta får aldrig gömma dagens poäng, streak eller delningsknapp.
-  const offline = await browser.newPage();
+  const offline = await (await browser.createBrowserContext()).newPage();
   watch(offline, "offline", true);
   await offline.setBypassServiceWorker(true);
   await offline.setRequestInterception(true);
   offline.on("request", (r) =>
     r.url().includes("/puzzles/") ? r.respond({ status: 404, body: "nope" }) : r.continue());
-  await offline.goto(BASE, { waitUntil: "domcontentloaded" });
-  await offline.evaluate(() => {
+  await offline.evaluateOnNewDocument((today) => {
     const round = (choice, r) => ({ choice, stopPct: 5, r, stopped: false, ticker: "TEST", year: 2020 });
-    const today = ChartleGame.stockholmDayIndex();
     localStorage.setItem("chartle", JSON.stringify({
       v: 3,
       totalR: 5,
@@ -387,7 +376,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         },
       },
     }));
-  });
+  }, require("../docs/game.js").stockholmDayIndex());
   await offline.goto(BASE, { waitUntil: "networkidle0" });
   await offline.waitForSelector("#day-summary:not(.hidden)", { timeout: 10000 });
   const offlineSummary = await offline.evaluate(() => ({

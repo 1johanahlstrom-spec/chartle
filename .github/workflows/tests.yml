@@ -27,6 +27,7 @@ jobs:
           python -m compileall -q server pipeline tests
           node --check docs/game.js
           node --check docs/app.js
+          node --check docs/storage.js
           node --check docs/pwa.js
           node --check docs/service-worker.js
           node --check tests/test_e2e.js

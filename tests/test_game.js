@@ -197,6 +197,43 @@ test("en dag på exakt 0R räknas som positiv — samma tröskel som streaken", 
   assert.strictEqual(stats.bestDay, 0);              // 0, inte null
 });
 
+test("Chartle #2 summeras i hundradelar och kan bara avslutas en gång", () => {
+  const state = { days: {}, stats: game.emptyStats(), totalR: 7.13, lastPlayedDay: 0, streak: 2 };
+  const rounds = makeDay([0.30, 0.35, 0.35, -1, 0]);
+  assert.equal(game.recordRound(state, 1, 2, rounds[2]), false);
+  rounds.forEach((round, i) => {
+    assert.equal(game.recordRound(state, 1, i, round), true);
+    assert.equal(game.recordRound(state, 1, i, round), false);
+  });
+  assert.equal(game.dayR(state.days[2]), 0);
+  assert.equal(state.streak, 3);
+  assert.equal(state.stats.positiveDays, 1);
+  assert.equal(state.stats.days, 1);
+  assert.equal(state.totalR, 7.13);
+});
+
+test("en felräknad v3-nolldag kan rättas utan att tappa äldre livstidsstatistik", () => {
+  const stats = { ...game.emptyStats(), days: 60, positiveDays: 40, maxStreak: 11 };
+  const state = { stats, streak: 0, lastPlayedDay: 16, days: {
+    16: { rounds: makeDay([1, 1, 1, 1, 1]) },
+    17: { rounds: makeDay([0.30, 0.35, 0.35, -1, 0]) },
+  } };
+  game.repairZeroDays(state);
+  assert.equal(state.stats.positiveDays, 41);
+  assert.equal(state.streak, 2);
+  assert.equal(state.stats.maxStreak, 11);
+});
+
+test("facit anger samma handelsdag och pris som användes i poängräkningen", () => {
+  const moves = makePuzzle([{ o: 101, h: 103, l: 99, c: 102 }, { o: 90, h: 110, l: 85, c: 108 }]);
+  const long = game.computeR(moves, "long", 5);
+  const short = game.computeR(moves, "short", 5);
+  assert.deepEqual([long.exitIndex, long.exitPrice, long.reason, long.r], [61, 90, "gap", -2]);
+  assert.deepEqual([short.exitIndex, short.exitPrice, short.reason, short.r], [61, 105, "stop", -1]);
+  const end = game.computeR(makePuzzle([{ o: 100, h: 150, l: 99, c: 140 }]), "long", 2);
+  assert.deepEqual([end.exitIndex, end.exitPrice, end.reason, end.rawR, end.r], [60, 140, "close", 20, 10]);
+});
+
 test("riktningsstatistiken räknar träffar och snitt per val", () => {
   const stats = game.emptyStats();
   game.recordDay(stats, makeDay([2, -1, 0, 4, 0]), 1);
