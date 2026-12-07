@@ -69,15 +69,37 @@ test("skräpindex ger alltid ett giltigt pussel, aldrig NaN", () => {
   }
 });
 
-test("pussel-URL:en är versionsstämplad så cachen kan invalideras", () => {
+test("pussel-URL:en är versionsstämplad och stödjer flera årsserier", () => {
   // Caddy cachar /puzzles/* som immutable och service workern cache-first.
-  // Utan versionsparameter skulle en lagad pusselfil aldrig nå installerade
-  // klienter, hur många deployer som helst.
   assert.match(String(game.PUZZLE_VERSION), /^\d+$/);
   assert.strictEqual(game.puzzleUrl(0), `puzzles/0.json?v=${game.PUZZLE_VERSION}`);
-  // Samma modulo-skydd som puzzleFileIndex: skräp och årsvarvning.
   assert.strictEqual(game.puzzleUrl(TOTAL_PUZZLES), `puzzles/0.json?v=${game.PUZZLE_VERSION}`);
   assert.strictEqual(game.puzzleUrl(NaN), `puzzles/0.json?v=${game.PUZZLE_VERSION}`);
+
+  // Två årsserier: år 1 ligger i puzzles/ (0..1824) och år 2 i puzzles-v2/ (0..1824)
+  // utan att gamla pusselindex ändras.
+  const twoYears = [
+    { dir: "puzzles", count: 1825, version: 1 },
+    { dir: "puzzles-v2", count: 1825, version: 2 },
+  ];
+  assert.strictEqual(game.puzzleUrl(0, twoYears), "puzzles/0.json?v=1");
+  assert.strictEqual(game.puzzleUrl(1824, twoYears), "puzzles/1824.json?v=1");
+  assert.strictEqual(game.puzzleUrl(1825, twoYears), "puzzles-v2/0.json?v=2");
+  assert.strictEqual(game.puzzleUrl(3649, twoYears), "puzzles-v2/1824.json?v=2");
+  assert.strictEqual(game.puzzleUrl(3650, twoYears), "puzzles/0.json?v=1");
+});
+
+test("priceBounds håller alltid stoppnivån synlig i diagrammet", () => {
+  const flat = makePuzzle([{ o: 100, h: 101, l: 99, c: 100 }]);
+  // Förhandsvisning av 8 % stopp på en lugn chart (99–101) ska expandera Y-axeln.
+  const preview = game.priceBounds(flat, 60, { previewStop: 8 });
+  assert.ok(preview.min < 92, `min ${preview.min} ska ligga under 92`);
+  assert.ok(preview.max > 108, `max ${preview.max} ska ligga över 108`);
+  // Efter beslut inkluderas den valda sidans stopp.
+  const longBounds = game.priceBounds(flat, 61, { choice: "long", stopPct: 8 });
+  assert.ok(longBounds.min < 92);
+  const shortBounds = game.priceBounds(flat, 61, { choice: "short", stopPct: 8 });
+  assert.ok(shortBounds.max > 108);
 });
 
 test("pusselkontraktet validerar alla serier och candles", () => {

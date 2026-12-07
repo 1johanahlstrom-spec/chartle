@@ -8,9 +8,11 @@ import ipaddress
 import json
 import math
 import os
+import signal
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from collections import defaultdict
 from contextlib import contextmanager
@@ -24,6 +26,7 @@ DB_PATH = Path(os.environ.get("CHARTLE_DB_PATH", "/data/chartle.db"))
 MAX_BODY_BYTES = 8_192
 MAX_LEADERBOARD_ROWS = 100
 SOCKET_TIMEOUT = 15.0
+HEALTH_CACHE_TTL = 5.0
 
 # Måste stämma med EPOCH_DAYS och tidszonen i docs/game.js.
 EPOCH_DATE = datetime.date(2026, 7, 5)
@@ -47,6 +50,11 @@ MAX_DAY_R = 300.0
 # Rate limiting per IP. Hindrar att någon fyller databasen med nya UUID:n.
 RATE_LIMIT = 10
 RATE_WINDOW = 3600.0
+RATE_MAX_KEYS = 10_000
+
+# Avvisa kontrolltecken, osynliga formattecken (t.ex. zero-width space och
+# bidi-override \u202e), surrogat, privat bruk samt rad-/styckesbrytare.
+_FORBIDDEN_NAME_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Zl", "Zp"})
 
 
 def current_puzzle_no(now: datetime.datetime | None = None) -> int:
@@ -55,9 +63,14 @@ def current_puzzle_no(now: datetime.datetime | None = None) -> int:
     return (today - EPOCH_DATE).days + 1
 
 
-def connect(db_path: Path = DB_PATH) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(db_path, timeout=10)
+def _db_path(db_path: Path | None) -> Path:
+    return DB_PATH if db_path is None else db_path
+
+
+def connect(db_path: Path | None = None) -> sqlite3.Connection:
+    path = _db_path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA busy_timeout = 10000")
@@ -108,7 +121,7 @@ def rebuild_scores(db: sqlite3.Connection) -> None:
     print(f"Byggde om scores-tabellen till {day_r_check()}", flush=True)
 
 
-def init_db(db_path: Path = DB_PATH) -> None:
+def init_db(db_path: Path | None = None) -> None:
     # OBS: "with sqlite3.connect(...)" commitar men STÄNGER INTE anslutningen —
     # därför database(), som gör båda.
     with database(db_path) as db:
@@ -125,9 +138,13 @@ def init_db(db_path: Path = DB_PATH) -> None:
         db.execute(
             "CREATE INDEX IF NOT EXISTS scores_day_r_idx ON scores(day, day_r DESC)"
         )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS scores_player_idx ON scores(player_id, id DESC)"
+        )
+    clear_health_cache()
 
 
-def database_healthy(db_path: Path = DB_PATH) -> bool:
+def database_healthy(db_path: Path | None = None) -> bool:
     """Kontrollera att databasen faktiskt går att läsa och skriva."""
     try:
         with database(db_path) as db:
@@ -139,8 +156,40 @@ def database_healthy(db_path: Path = DB_PATH) -> bool:
         return False
 
 
+_health_lock = threading.Lock()
+_health_cache: tuple[Path, int, float, bool] | None = None
+
+
+def clear_health_cache() -> None:
+    global _health_cache
+    with _health_lock:
+        _health_cache = None
+
+
+def cached_database_healthy(
+    db_path: Path | None = None, ttl: float = HEALTH_CACHE_TTL
+) -> bool:
+    """Cacha skrivkontrollen kort så publik /api/health inte kan svälta ut SQLite."""
+    global _health_cache
+    path = _db_path(db_path)
+    fn_id = id(database_healthy)
+    now = time.monotonic()
+    with _health_lock:
+        if (
+            ttl > 0
+            and _health_cache is not None
+            and _health_cache[0] == path
+            and _health_cache[1] == fn_id
+            and now - _health_cache[2] < ttl
+        ):
+            return _health_cache[3]
+        healthy = database_healthy(path)
+        _health_cache = (path, fn_id, time.monotonic(), healthy)
+        return healthy
+
+
 @contextmanager
-def database(db_path: Path = DB_PATH):
+def database(db_path: Path | None = None):
     db = connect(db_path)
     try:
         yield db
@@ -223,8 +272,10 @@ def clean_score(payload: object) -> tuple[int, str, str, float]:
     if not isinstance(name, str):
         raise ValueError("Ogiltigt namn")
     name = " ".join(name.strip().split())
-    if not 1 <= len(name) <= 20 or any(ord(char) < 32 for char in name):
+    if not 1 <= len(name) <= 20:
         raise ValueError("Namnet måste vara 1–20 tecken")
+    if any(unicodedata.category(char) in _FORBIDDEN_NAME_CATEGORIES for char in name):
+        raise ValueError("Namnet innehåller ogiltiga tecken")
 
     day_r = payload.get("day_r")
     if isinstance(day_r, bool) or not isinstance(day_r, (int, float)):
@@ -240,7 +291,7 @@ def clean_score(payload: object) -> tuple[int, str, str, float]:
     return day, player_id, name, day_r
 
 
-def insert_score(payload: object, db_path: Path = DB_PATH) -> None:
+def insert_score(payload: object, db_path: Path | None = None) -> None:
     score = clean_score(payload)
     with database(db_path) as db:
         db.execute(
@@ -249,8 +300,54 @@ def insert_score(payload: object, db_path: Path = DB_PATH) -> None:
         )
 
 
+def _split_ranked(rows, limit: int, me_id: str | None) -> dict:
+    total_players = rows[0]["total_players"] if rows else 0
+    top_rows = []
+    me_row = None
+    for row in rows:
+        item = dict(row)
+        player_id = item.pop("player_id")
+        item.pop("total_players", None)
+        item["me"] = me_id is not None and player_id == me_id
+        if item["rank"] <= limit:
+            top_rows.append(item)
+        if item["me"]:
+            me_row = item
+    return {"rows": top_rows, "total_players": total_players, "me": me_row}
+
+
+def today_leaderboard_with_rank(
+    day: int, limit: int, db_path: Path | None = None, me_id: str | None = None
+) -> dict:
+    with database(db_path) as db:
+        rows = db.execute(
+            """
+            WITH ranked AS (
+                SELECT
+                    ROW_NUMBER() OVER (ORDER BY day_r DESC, created_at ASC, id ASC) AS rank,
+                    player_id,
+                    name,
+                    day_r
+                FROM scores
+                WHERE day = ?
+            )
+            SELECT
+                rank,
+                player_id,
+                name,
+                day_r,
+                (SELECT COUNT(*) FROM ranked) AS total_players
+            FROM ranked
+            WHERE rank <= ? OR (? IS NOT NULL AND player_id = ?)
+            ORDER BY rank ASC
+            """,
+            (day, limit, me_id, me_id),
+        ).fetchall()
+    return _split_ranked(rows, limit, me_id)
+
+
 def today_leaderboard(
-    day: int, limit: int, db_path: Path = DB_PATH, me_id: str | None = None
+    day: int, limit: int, db_path: Path | None = None, me_id: str | None = None
 ) -> list[dict]:
     with database(db_path) as db:
         rows = db.execute(
@@ -277,18 +374,18 @@ LEADERBOARD_WINDOW_DAYS = 30
 MIN_DAYS_FOR_AVERAGE = 3
 
 _LEADERBOARD_ORDER = {
-    "total": "total_r DESC, days DESC, scores.player_id ASC",
-    "average": "avg_r DESC, days DESC, scores.player_id ASC",
+    "total": "total_r DESC, days DESC, player_id ASC",
+    "average": "avg_r DESC, days DESC, player_id ASC",
 }
 
 
-def window_leaderboard(
+def window_leaderboard_with_rank(
     limit: int,
-    db_path: Path = DB_PATH,
+    db_path: Path | None = None,
     order: str = "total",
     me_id: str | None = None,
-) -> list[dict]:
-    """Ställning över de senaste LEADERBOARD_WINDOW_DAYS dagarna.
+) -> dict:
+    """Ställning över de senaste LEADERBOARD_WINDOW_DAYS dagarna inklusive egen placering.
 
     order väljs ur en whitelist — värdet går rakt in i SQL:en och får aldrig
     komma från en query-parameter utan att passera _LEADERBOARD_ORDER.
@@ -297,64 +394,118 @@ def window_leaderboard(
         raise ValueError(f"Ogiltig sortering: {order}")
     since = current_puzzle_no() - LEADERBOARD_WINDOW_DAYS
     having = "HAVING days >= ?" if order == "average" else ""
-    params: tuple = (since, MIN_DAYS_FOR_AVERAGE, limit) if order == "average" else (since, limit)
+    params: tuple = (
+        (since, MIN_DAYS_FOR_AVERAGE, limit, me_id, me_id)
+        if order == "average"
+        else (since, limit, me_id, me_id)
+    )
 
     with database(db_path) as db:
         rows = db.execute(
             f"""
+            WITH aggregated AS (
+                SELECT
+                    scores.player_id,
+                    (
+                        SELECT latest.name
+                        FROM scores AS latest
+                        WHERE latest.player_id = scores.player_id
+                        ORDER BY latest.created_at DESC, latest.id DESC
+                        LIMIT 1
+                    ) AS name,
+                    ROUND(SUM(scores.day_r), 2) AS total_r,
+                    ROUND(AVG(scores.day_r), 2) AS avg_r,
+                    COUNT(*) AS days
+                FROM scores
+                WHERE scores.day > ?
+                GROUP BY scores.player_id
+                {having}
+            ),
+            ranked AS (
+                SELECT
+                    ROW_NUMBER() OVER (ORDER BY {_LEADERBOARD_ORDER[order]}) AS rank,
+                    player_id,
+                    name,
+                    total_r,
+                    avg_r,
+                    days
+                FROM aggregated
+            )
             SELECT
-                scores.player_id,
-                (
-                    SELECT latest.name
-                    FROM scores AS latest
-                    WHERE latest.player_id = scores.player_id
-                    ORDER BY latest.created_at DESC, latest.id DESC
-                    LIMIT 1
-                ) AS name,
-                ROUND(SUM(scores.day_r), 1) AS total_r,
-                ROUND(AVG(scores.day_r), 2) AS avg_r,
-                COUNT(*) AS days
-            FROM scores
-            WHERE scores.day > ?
-            GROUP BY scores.player_id
-            {having}
-            ORDER BY {_LEADERBOARD_ORDER[order]}
-            LIMIT ?
+                rank,
+                player_id,
+                name,
+                total_r,
+                avg_r,
+                days,
+                (SELECT COUNT(*) FROM ranked) AS total_players
+            FROM ranked
+            WHERE rank <= ? OR (? IS NOT NULL AND player_id = ?)
+            ORDER BY rank ASC
             """,
             params,
         ).fetchall()
-    return public_rows(rows, me_id)
+    return _split_ranked(rows, limit, me_id)
+
+
+def window_leaderboard(
+    limit: int,
+    db_path: Path | None = None,
+    order: str = "total",
+    me_id: str | None = None,
+) -> list[dict]:
+    """Ställning över de senaste LEADERBOARD_WINDOW_DAYS dagarna."""
+    data = window_leaderboard_with_rank(limit, db_path, order, me_id)
+    return [{k: v for k, v in row.items() if k != "rank"} for row in data["rows"]]
 
 
 def total_leaderboard(
-    limit: int, db_path: Path = DB_PATH, me_id: str | None = None
+    limit: int, db_path: Path | None = None, me_id: str | None = None
 ) -> list[dict]:
     return window_leaderboard(limit, db_path, "total", me_id)
 
 
 def average_leaderboard(
-    limit: int, db_path: Path = DB_PATH, me_id: str | None = None
+    limit: int, db_path: Path | None = None, me_id: str | None = None
 ) -> list[dict]:
     return window_leaderboard(limit, db_path, "average", me_id)
 
 
 class RateLimiter:
-    """Glidande fönster per IP. Städar bort gamla nycklar så att dicten inte växer."""
+    """Glidande fönster per IP med begränsat minne."""
 
-    def __init__(self, limit: int = RATE_LIMIT, window: float = RATE_WINDOW) -> None:
+    def __init__(
+        self,
+        limit: int = RATE_LIMIT,
+        window: float = RATE_WINDOW,
+        max_keys: int = RATE_MAX_KEYS,
+    ) -> None:
         self.limit = limit
         self.window = window
+        self.max_keys = max(1, max_keys)
         self.hits: dict[str, list[float]] = defaultdict(list)
         self.lock = threading.Lock()
+        self._last_sweep = time.monotonic()
+
+    def _sweep(self, now: float) -> None:
+        for other, stamps in list(self.hits.items()):
+            fresh = [t for t in stamps if now - t < self.window]
+            if fresh:
+                self.hits[other] = fresh
+            else:
+                del self.hits[other]
+        self._last_sweep = now
 
     def check(self, key: str) -> bool:
         """True om anropet ryms inom kvoten (och räknas då in)."""
         now = time.monotonic()
         with self.lock:
-            for other, stamps in list(self.hits.items()):
-                if not [t for t in stamps if now - t < self.window]:
-                    del self.hits[other]
-            recent = [t for t in self.hits[key] if now - t < self.window]
+            if now - self._last_sweep >= 60.0 or len(self.hits) >= self.max_keys:
+                self._sweep(now)
+            if key not in self.hits and len(self.hits) >= self.max_keys:
+                oldest = min(self.hits, key=lambda k: self.hits[k][-1])
+                del self.hits[oldest]
+            recent = [t for t in self.hits.get(key, ()) if now - t < self.window]
             if len(recent) >= self.limit:
                 self.hits[key] = recent
                 return False
@@ -364,6 +515,8 @@ class RateLimiter:
 
 
 post_limiter = RateLimiter()
+
+_SOCKET_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
 
 
 class ChartleHandler(BaseHTTPRequestHandler):
@@ -380,47 +533,77 @@ class ChartleHandler(BaseHTTPRequestHandler):
             self.headers.get("X-Real-IP"), self.client_address[0]
         )
 
-    def send_json(self, status: int, body: object) -> None:
+    def send_json(self, status: int, body: object, *, send_body: bool = True) -> None:
         data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if send_body:
+                self.wfile.write(data)
+        except _SOCKET_ERRORS:
+            # Klienten avbröt anslutningen — inget server- eller databasfel.
+            pass
 
-    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+    def _handle_get(self, *, send_body: bool) -> None:
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         me_id = requested_player_id(self.headers)
+        with_rank = query.get("with_rank", [""])[0] in ("1", "true")
         try:
             if parsed.path == "/api/health":
-                healthy = database_healthy()
-                self.send_json(200 if healthy else 503, {"status": "ok" if healthy else "unhealthy"})
-                return
-            if parsed.path == "/api/leaderboard/today":
+                healthy = cached_database_healthy()
+                status = 200 if healthy else 503
+                body: object = {"status": "ok" if healthy else "unhealthy"}
+            elif parsed.path == "/api/leaderboard/today":
                 day = positive_int(query, "day")
-                self.send_json(
-                    200, today_leaderboard(day, row_limit(query), me_id=me_id)
+                limit = row_limit(query)
+                status = 200
+                body = (
+                    today_leaderboard_with_rank(day, limit, me_id=me_id)
+                    if with_rank
+                    else today_leaderboard(day, limit, me_id=me_id)
                 )
-                return
-            if parsed.path == "/api/leaderboard/total":
-                self.send_json(200, total_leaderboard(row_limit(query), me_id=me_id))
-                return
-            if parsed.path == "/api/leaderboard/average":
-                self.send_json(200, average_leaderboard(row_limit(query), me_id=me_id))
+            elif parsed.path == "/api/leaderboard/total":
+                limit = row_limit(query)
+                status = 200
+                body = (
+                    window_leaderboard_with_rank(limit, order="total", me_id=me_id)
+                    if with_rank
+                    else total_leaderboard(limit, me_id=me_id)
+                )
+            elif parsed.path == "/api/leaderboard/average":
+                limit = row_limit(query)
+                status = 200
+                body = (
+                    window_leaderboard_with_rank(limit, order="average", me_id=me_id)
+                    if with_rank
+                    else average_leaderboard(limit, me_id=me_id)
+                )
+            else:
+                self.send_json(404, {"error": "Hittades inte"}, send_body=send_body)
                 return
         except ValueError as error:
-            self.send_json(400, {"error": str(error)})
+            self.send_json(400, {"error": str(error)}, send_body=send_body)
             return
         except (OSError, sqlite3.Error) as error:
             # En låst eller trasig databas ska bli ett tydligt 503, inte en
             # stack trace och en stängd anslutning utan svar.
             print(f"Databasfel vid GET {parsed.path}: {error}", flush=True)
-            self.send_json(503, {"error": "Databasen är inte tillgänglig"})
+            self.send_json(
+                503, {"error": "Databasen är inte tillgänglig"}, send_body=send_body
+            )
             return
-        self.send_json(404, {"error": "Hittades inte"})
+        self.send_json(status, body, send_body=send_body)
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        self._handle_get(send_body=True)
+
+    def do_HEAD(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        self._handle_get(send_body=False)
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         if urlparse(self.path).path != "/api/scores":
@@ -430,14 +613,31 @@ class ChartleHandler(BaseHTTPRequestHandler):
             self.send_json(429, {"error": "För många inskick — försök senare"})
             return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
+            raw_length = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_length)
+            except ValueError as error:
+                raise ValueError("Ogiltig storlek") from error
             if not 0 < length <= MAX_BODY_BYTES:
                 raise ValueError("Ogiltig storlek")
-            payload = json.loads(self.rfile.read(length), parse_constant=reject_constant)
-            insert_score(payload)
+            raw_body = self.rfile.read(length)
+            if len(raw_body) != length:
+                raise ValueError("Ofullständigt anrop")
+            payload = json.loads(raw_body.decode("utf-8"), parse_constant=reject_constant)
+        except _SOCKET_ERRORS:
+            return
+        except UnicodeDecodeError:
+            self.send_json(400, {"error": "Ogiltig teckenkodning"})
+            return
         except json.JSONDecodeError:
             self.send_json(400, {"error": "Ogiltig JSON"})
             return
+        except ValueError as error:
+            self.send_json(400, {"error": str(error)})
+            return
+
+        try:
+            insert_score(payload)
         except ValueError as error:
             self.send_json(400, {"error": str(error)})
             return
@@ -473,12 +673,18 @@ def row_limit(query: dict[str, list[str]]) -> int:
 def main() -> None:
     init_db()
     server = ThreadingHTTPServer(("0.0.0.0", 8080), ChartleHandler)
-    server.daemon_threads = True
+    # Vänta in pågående förfrågningar vid stopp så inga skrivningar klipps mitt i.
+    server.daemon_threads = False
+
+    def request_shutdown(_signum: int, _frame: object) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+
     print("Chartle API lyssnar på port 8080", flush=True)
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         server.server_close()
 

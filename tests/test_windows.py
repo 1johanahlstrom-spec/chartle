@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from pipeline.build_puzzles import has_unadjusted_split, score_candidate, valid_ohlcv
 from pipeline.puzzle_windows import published_windows, verify_export
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -58,3 +59,21 @@ class WindowTest(unittest.TestCase):
             (target / "0.json").write_text('{"meta":"!!!"}')
             with self.assertRaisesRegex(ValueError, "0.json"):
                 published_windows([target])
+
+    def test_candidate_validation_blocks_splits_and_invalid_ohlcv(self):
+        self.assertTrue(valid_ohlcv([100], [105], [98], [102], [10]))
+        self.assertFalse(valid_ohlcv([100], [105], [98], [102], [-1]))
+        self.assertFalse(valid_ohlcv([106], [105], [98], [102], [10]))
+        self.assertFalse(valid_ohlcv([100], [105], [0], [102], [10]))
+
+        self.assertFalse(has_unadjusted_split([100, 102, 99, 105]))
+        self.assertTrue(has_unadjusted_split([100, 102, 51, 52]))     # 2:1-split
+        self.assertTrue(has_unadjusted_split([100, 33.4, 34]))        # 3:1-split
+
+    def test_candidate_scoring_caps_tail_returns(self):
+        normal_lbl, normal_q = score_candidate(0.20, 0.10, 0.8, 0.01)
+        squeeze_lbl, squeeze_q = score_candidate(2.50, 0.10, 0.8, 0.01)
+        self.assertEqual(normal_lbl, "long")
+        self.assertEqual(squeeze_lbl, "long")
+        self.assertAlmostEqual(normal_q, squeeze_q)
+        self.assertIsNone(score_candidate(0.03, 0.0, 0.5, 0.01))

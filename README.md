@@ -13,17 +13,17 @@ Monday 1987 till dot-com och 2020-talet.
 
 ```
 pipeline/           Python-skript som körs EN gång lokalt
-  fetch_data.py     Steg 1: hämtar dagsdata 1962–2024 för 85 tickers (yfinance)
-  build_puzzles.py  Steg 2–4: väljer 1825 fönster, normaliserar, skriver JSON
+  fetch_data.py     Steg 1: hämtar dagsdata från 1962 för 85 tickers (yfinance)
+  build_puzzles.py  Steg 2–4: väljer 1825 fönster, validerar, normaliserar, skriver JSON
   repair_splits.py  Lagar pussel där yfinance missat en split
-docs/                Hela spelets webbklient
+docs/                Hela spelets webbklient (inga externa beroenden)
   index.html
   style.css
-  game.js           Ren spellogik (dygnsgräns, pusselval, SMA, R) — testad
+  game.js           Ren spellogik (dygnsgräns, pusselval, serier, SMA, R) — testad
+  chart.js          Lättviktig SVG-diagramritare (candlesticks, volym, MA, stopp)
   storage.js        Migrering och synkroniserat sparande mellan flikar
-  app.js            DOM, chart, spelflöde, leaderboard
+  app.js            DOM, spelflöde, rundgranskning, leaderboard
   config.js
-  vendor/           Plotly, självhostad (inget CDN)
   puzzles/          1825 st JSON-filer (~2,4 kB styck, ~4,3 MB totalt)
 server/              Litet leaderboard-API (Python + SQLite)
 tests/               node --test för spellogiken, unittest för API och pusseldata
@@ -70,9 +70,10 @@ En direktlänk som `http://localhost:8137/?p=42` öppnar övningspussel 42.
 ### Installera som app
 
 Chartle har ett webbappmanifest, en egen ikon och offline-stöd. Service workern
-hämtar HTML, egen JS/CSS och manifestet från nätet först (cachen är reserv när
-nätet är borta), medan pussel och Plotly som är oföränderliga cachas först. Då
-slår en deploy igenom direkt i en installerad app i stället för att fastna på
+delar upp cachen i två: HTML, egen JS/CSS och manifestet hämtas från nätet först
+(`SHELL_CACHE`, cachen är reserv när nätet är borta), medan oföränderliga pussel
+och ikoner cachas först i `ASSET_CACHE` så de överlever vanliga frontend-deployer.
+Då slår en deploy igenom direkt i en installerad app i stället för att fastna på
 förra versionens `app.js`. På Firefox för
 Android: öppna Chartle över HTTPS, välj menyn och tryck **Installera** eller
 **Lägg till på startskärmen**. På Firefox för Windows 143 eller senare finns
@@ -96,14 +97,17 @@ python3 build_puzzles.py --check ../puzzles-next
 ```
 
 Samma rådata och publiceringshistorik ger samma urval (seed 42).
-Generatorns mål är 750 long / 450 short / 625 avstå. Det publicerade setet är
-751 long / 449 short / 625 neutral efter att pussel 1480 korrigerades från ett
-felaktigt short-facit till long. Generatorn utesluter hela perioden från första
-synliga dagen till sista utfallsdagen för varje tidigare pussel i samma ticker.
+Det publicerade v1-setet är 751 long / 449 short / 625 neutral efter att pussel
+1480 korrigerades från ett felaktigt short-facit till long. Nästa serie (v2) har
+en jämnare fördelning (625 long / 550 short / 650 neutral), kapad svansvikt i
+kvalitetspoängen samt inbyggd split- och OHLCV-kontroll direkt vid kandidatvalet.
+Generatorn utesluter hela perioden från första synliga dagen till sista
+utfallsdagen för varje tidigare pussel i samma ticker.
 Den läser `docs/puzzles` och versionskatalogerna `docs/puzzles-vN` automatiskt.
 Ange ytterligare arkiv med `--published SÖKVÄG`, en gång per arkiv. Samma
 kontroll körs på de färdigskrivna filerna före katalogbytet och med `--check`.
-Två intervall som delar en enda handelsdag räknas som överlapp.
+Två intervall som delar en enda handelsdag räknas som överlapp. Lägg sedan till
+den nya serien i `PUZZLE_SERIES` i `docs/game.js` utan att röra v1.
 
 **Publicerade pussel är oföränderliga.** Caddy cachar `/puzzles/*` i ett år som
 `immutable` och service workern använder cache-first för samma filer. Ändrar du
@@ -145,11 +149,14 @@ URL:en blir ny. `repair_splits.py --apply` vägrar annars utan
   per dag, bästa dag, längsta streak och träffprocent per riktning. Siffrorna
   aggregeras i `state.stats` när en dag spelats klart, eftersom `state.days`
   bara behåller de 30 senaste dagarna.
-- **Facit och jämförelse.** En diamant i diagrammet markerar utgångskursen.
+- **Facit och jämförelse.** Redan före beslut förhandsvisas vald stoppnivå i
+  diagrammet och Y-axeln ser till att stoppen aldrig klipps ur bild. En vertikal
+  skiljelinje markerar beslutsdagen och en diamant markerar utgångskursen.
   Facit förklarar vilken dag positionen stängdes och hur priset gav rundans R.
-  Dagssummeringen visar de fem rundorna och skillnaden mot att välja Long med
-  5 % stopp i varje runda. Jämförelsen sparas tillsammans med nya rundor så
-  att den också går att läsa offline.
+  Dagssummeringen visar de fem rundorna (klickbara för eftergranskning i
+  diagrammet) och skillnaden mot att välja Long med 5 % stopp i varje runda.
+  Jämförelsen sparas tillsammans med nya rundor så att den också går att läsa
+  offline.
 
 ## Leaderboard
 
@@ -165,8 +172,12 @@ Tre flikar, alla med 25 rader:
 | Flik | Endpoint | Innehåll |
 |---|---|---|
 | Idag | `/api/leaderboard/today?day=N` | Dagens ställning |
-| 30 dagar | `/api/leaderboard/total` | Summa R över `LEADERBOARD_WINDOW_DAYS` |
+| 30 dagar | `/api/leaderboard/total` | Summa R (hundradelar) över `LEADERBOARD_WINDOW_DAYS` |
 | Snitt | `/api/leaderboard/average` | Snitt-R per dag, kräver `MIN_DAYS_FOR_AVERAGE` |
+
+Med `?with_rank=1` och `X-Player-Id` returneras även spelarens egen placering
+och totalt antal spelare, så den egna platsen visas under tabellen även utanför
+topp 25.
 
 Fönstret finns för att en enskild lyckoträff ska blekna i stället för att låsa
 listan permanent, och snittfliken för att belöna jämnhet framför antal spelade
@@ -234,8 +245,8 @@ docker compose up -d --build
 ```
 
 Releasekontroll: kör `./tests/run.sh`, kontrollera `docker compose config`, ta
-en databasbackup, bumpa `?v=` i `docs/index.html` **och** `CACHE`/`APP_SHELL` i
-`docs/service-worker.js` till samma nummer vid frontendändringar, deploya och
+en databasbackup, bumpa `?v=` i `docs/index.html` **och** `SHELL_CACHE`/`APP_SHELL`
+i `docs/service-worker.js` till samma nummer vid frontendändringar, deploya och
 verifiera `/api/health`. `tests/test_contract.py` failar om versionerna glider
 isär. Containerbilder och GitHub Actions är låsta till digest/SHA; Dependabot
 föreslår månatliga uppdateringar.
@@ -251,11 +262,12 @@ statiska och ligger i git — databasen gör det inte.
 
 Skriptet använder `VACUUM INTO`, inte `docker cp` av `chartle.db`: SQLite kör
 i WAL-läge, så färska inskick ligger i `chartle.db-wal` och en kopia av bara
-huvudfilen kan sakna de senaste dagarnas resultat. Det verifierar att kopian
-går att läsa, roterar bort allt äldre än 14 backuper till `~/chartle-backup/`,
-och rör kvittofilen `.senast-lyckad` sist — dess tidsstämpel är därför ett
-ärligt svar på "när lyckades backupen senast?".
-Varje backup kör även `PRAGMA integrity_check` innan den godkänns.
+huvudfilen kan sakna de senaste dagarnas resultat. Det sätter `chmod 600` på
+backupfilen, verifierar att kopian går att läsa med `PRAGMA integrity_check`,
+synkar valfritt offsite om `OFFSITE_TARGET` är satt (via `rsync`), roterar bort
+allt äldre än 14 backuper till `~/chartle-backup/`, och rör kvittofilen
+`.senast-lyckad` sist — dess tidsstämpel är därför ett ärligt svar på "när
+lyckades backupen senast?".
 
 Installerad i crontab:
 

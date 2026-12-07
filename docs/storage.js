@@ -31,7 +31,6 @@ const ChartleStorage = (() => {
       state.v = 4;
     }
     state.stats ||= ChartleGame.statsFromDays(state.days, ChartleGame.ROUNDS);
-    state.streak = ChartleGame.visibleStreak(state.streak, state.lastPlayedDay, ChartleGame.stockholmDayIndex());
     state.playerId ||= playerId();
     return state;
   }

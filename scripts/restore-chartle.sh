@@ -13,7 +13,24 @@ if [[ ! -f "$KALLA" ]]; then
   exit 1
 fi
 
-python3 -c "import sqlite3; db=sqlite3.connect('file:$KALLA?mode=ro', uri=True); result=db.execute('PRAGMA integrity_check').fetchone()[0]; assert result == 'ok', result; print(db.execute('SELECT count(*) FROM scores').fetchone()[0], 'resultat verifierade')"
+python3 - "$KALLA" <<'PY'
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+uri = Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+with closing(sqlite3.connect(uri, uri=True)) as db:
+    result = db.execute("PRAGMA integrity_check").fetchone()[0]
+    if result != "ok":
+        raise SystemExit(f"FEL: integrity_check misslyckades: {result}")
+    cols = {row[1] for row in db.execute("PRAGMA table_info(scores)").fetchall()}
+    required = {"day", "player_id", "name", "day_r"}
+    if not required.issubset(cols):
+        raise SystemExit(f"FEL: scores-tabellen saknar kolumner: {sorted(required - cols)}")
+    count = db.execute("SELECT count(*) FROM scores").fetchone()[0]
+    print(f"{count} resultat verifierade")
+PY
 
 if [[ "${2:-}" != "--apply" ]]; then
   echo "Torrkörning klar. Kör samma kommando med --apply för att återställa."

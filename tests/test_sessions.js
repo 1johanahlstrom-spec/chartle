@@ -175,7 +175,7 @@ async function loadingAndPractice(browser) {
       .includes(Number(new URL(first).searchParams.get("p"))));
     await play(page, ["long"]);
     assert.match(await page.$eval("#result-exit", el => el.textContent), /dag \d+/i);
-    assert.ok(await page.$eval("#chart", chart => chart.data.some(s => s.name === "Utgång")));
+    assert.ok(await page.$eval("#chart", chart => !!chart.querySelector("[data-exit]")));
     await Promise.all([page.waitForNavigation(), page.click("#btn-next")]);
     await ready(page);
     assert.notEqual(page.url(), first);
@@ -184,15 +184,15 @@ async function loadingAndPractice(browser) {
     await page.click('[data-stop="2"]');
     await play(page, ["long"]);
     assert.match(await page.$eval("#result-exit", el => el.textContent), /poängtak/);
-    const marker = await page.$eval("#chart", chart => {
-      const trace = chart.data.find(s => s.name === "Utgång");
-      return [trace.x[0], trace.y[0]];
-    });
+    const marker = await page.$eval("#chart [data-exit]", el => [
+      Number(el.dataset.exitIndex),
+      Number(el.dataset.exitPrice),
+    ]);
     const outcome = game.computeR(require("../docs/puzzles/1246.json"), "long", 2);
     assert.deepEqual(marker, [outcome.exitIndex, outcome.exitPrice]);
     await page.click("#btn-replay");
     await ready(page);
-    assert.equal(await page.$eval("#chart", chart => chart.data.some(s => s.name === "Utgång")), false);
+    assert.equal(await page.$eval("#chart", chart => !!chart.querySelector("[data-exit]")), false);
   } finally { await context.close(); }
 }
 

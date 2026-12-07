@@ -6,15 +6,23 @@
 
   const EPOCH_DAYS = Math.floor(Date.UTC(2026, 6, 5) / 86400000);  // 2026-07-05 = Chartle #1
   const ROUNDS = 5;
-  const TOTAL_PUZZLES = 1825;                       // 5 pussel/dag × 365 dagar
-  const DAYS_OF_CONTENT = TOTAL_PUZZLES / ROUNDS;   // 365 dagar innan pusslen börjar om
   const ENTRY = 100;                                // normaliserat: sista synliga close = 100
 
-  // Pusselsetets version. Den ingår i varje pussel-URL (?v=N) eftersom
-  // Caddy och service workern cachas hårt/evigt. Ändras en publicerad
-  // pusselfil — t.ex. av repair_splits.py — måste versionen bumpas, annars
-  // fortsätter gamla webbläsare att spela den gamla filen från cachen.
+  // Pusselsetets version för den första serien. Den ingår i varje pussel-URL
+  // (?v=N) eftersom Caddy och service workern cachas hårt/evigt. Ändras en
+  // publicerad pusselfil — t.ex. av repair_splits.py — måste versionen bumpas,
+  // annars fortsätter gamla webbläsare att spela den gamla filen från cachen.
   const PUZZLE_VERSION = 1;
+
+  // Publicerade pusselbanker i kronologisk ordning. Lägg till nästa års bank
+  // som en ny post (t.ex. { dir: "puzzles-v2", count: 1825, version: 1 })
+  // utan att ändra befintliga rader — då slipper gamla dagar numreras om.
+  const PUZZLE_SERIES = Object.freeze([
+    Object.freeze({ dir: "puzzles", count: 1825, version: PUZZLE_VERSION }),
+  ]);
+
+  const TOTAL_PUZZLES = PUZZLE_SERIES.reduce((sum, series) => sum + series.count, 0);
+  const DAYS_OF_CONTENT = TOTAL_PUZZLES / ROUNDS;   // 365 dagar innan pusslen börjar om
 
   // Tak per runda. R har annars ingen gräns åt något håll — nämnaren är
   // stoppavståndet, så ett 2 %-stopp på GME-squeezen 2021-02-23 ger +224.5R
@@ -49,23 +57,39 @@
     return days - EPOCH_DAYS;
   }
 
-  // Modulo som alltid landar i 0..TOTAL_PUZZLES-1, även för negativa tal
+  // Modulo som alltid landar i 0..total-1, även för negativa tal
   // (felställd klocka före epoken) och skräp (?p=abc → NaN).
-  function puzzleFileIndex(raw) {
+  function puzzleFileIndex(raw, total = TOTAL_PUZZLES) {
     if (!Number.isFinite(raw)) return 0;
-    return ((Math.trunc(raw) % TOTAL_PUZZLES) + TOTAL_PUZZLES) % TOTAL_PUZZLES;
+    return ((Math.trunc(raw) % total) + total) % total;
+  }
+
+  // Slår upp vilken pusselbank (katalog, lokal filindex, version) ett globalt
+  // pusselnummer pekar på. Förberedelse för år 2 (puzzles-v2/) utan omnumrering.
+  function puzzleLocation(raw, seriesList = PUZZLE_SERIES) {
+    const total = seriesList.reduce((sum, series) => sum + series.count, 0);
+    let offset = puzzleFileIndex(raw, total);
+    for (const series of seriesList) {
+      if (offset < series.count) {
+        return { dir: series.dir, index: offset, version: series.version };
+      }
+      offset -= series.count;
+    }
+    const first = seriesList[0];
+    return { dir: first.dir, index: 0, version: first.version };
   }
 
   // Enda stället som bygger en pussel-URL. app.js hämtar rundor härifrån och
   // pwa.js förhämtar dagens fem — annars kunde de två glida isär och ladda
   // olika versioner av samma pussel.
-  function puzzleUrl(raw) {
-    return `puzzles/${puzzleFileIndex(raw)}.json?v=${PUZZLE_VERSION}`;
+  function puzzleUrl(raw, seriesList = PUZZLE_SERIES) {
+    const loc = puzzleLocation(raw, seriesList);
+    return `${loc.dir}/${loc.index}.json?v=${loc.version}`;
   }
 
-  // Validera hela kontraktet innan data når Plotly eller poänglogiken. Filerna
-  // är statiska, men en ofullständig deploy ska ge ett begripligt laddfel i
-  // stället för en krasch flera funktionsanrop senare.
+  // Validera hela kontraktet innan data når diagrammet eller poänglogiken.
+  // Filerna är statiska, men en ofullständig deploy ska ge ett begripligt
+  // laddfel i stället för en krasch flera funktionsanrop senare.
   function validatePuzzle(puzzle) {
     if (!puzzle || typeof puzzle !== "object") throw new Error("Pusslet är inte ett objekt");
     if (!Number.isInteger(puzzle.visible) || puzzle.visible < 1)
@@ -92,7 +116,7 @@
 
   // Glidande medelvärde (SMA) på close. Måste matas med de redan visade
   // candlesen — aldrig hela serien — annars läcker framtida data. De första
-  // (period-1) punkterna blir null → Plotly ritar ingen ofullständig linje.
+  // (period-1) punkterna blir null → diagrammet ritar ingen ofullständig linje.
   function sma(closes, period) {
     const out = [];
     let sum = 0;
@@ -102,6 +126,31 @@
       out.push(i >= period - 1 ? sum / period : null);
     }
     return out;
+  }
+
+  // Beräkna prisaxelns spann så att varken candles, entry eller vald stoppnivå
+  // klipps ur bild (varken vid förhandsvisning före beslut eller under utspelning).
+  function priceBounds(puzzle, n, options = {}) {
+    const { choice = null, stopPct = null, previewStop = null } = options;
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < n; i++) {
+      if (puzzle.l[i] < min) min = puzzle.l[i];
+      if (puzzle.h[i] > max) max = puzzle.h[i];
+    }
+    if (choice === "long" && Number.isFinite(stopPct) && stopPct > 0) {
+      min = Math.min(min, ENTRY - stopPct);
+      max = Math.max(max, ENTRY);
+    } else if (choice === "short" && Number.isFinite(stopPct) && stopPct > 0) {
+      max = Math.max(max, ENTRY + stopPct);
+      min = Math.min(min, ENTRY);
+    } else if (choice === null && Number.isFinite(previewStop) && previewStop > 0) {
+      min = Math.min(min, ENTRY - previewStop);
+      max = Math.max(max, ENTRY + previewStop);
+    }
+    const span = Math.max(max - min, 1);
+    const pad = span * 0.08;
+    return { min: min - pad, max: max + pad };
   }
 
   // R-multipel. Long: stop under entry. Gap förbi stoppen fylls på open, så
@@ -245,9 +294,9 @@
     return summary;
   }
 
-  // Streaken ska nollställas så snart en hel dag missats, inte först när
-  // nästa dag spelas klart. Annars visar headern "🔥 12" hela den missade
-  // dagen och ända fram till nästa avslutade runda.
+  // Streaken ska visas som noll så snart en hel dag missats, inte först när
+  // nästa dag spelas klart. Beräknas vid visning utan att förstöra sparningen
+  // om enhetens klocka tillfälligt råkar stå fel.
   function visibleStreak(streak, lastPlayedDay, todayIndex) {
     const current = Number.isInteger(streak) && streak > 0 ? streak : 0;
     // Äldre state (före lastPlayedDay) har ingen dag att jämföra med — behåll
@@ -304,10 +353,11 @@
 
   const api = {
     EPOCH_DAYS, ROUNDS, TOTAL_PUZZLES, DAYS_OF_CONTENT, ENTRY, MAX_R,
-    PUZZLE_VERSION,
-    stockholmDayIndex, puzzleFileIndex, puzzleUrl, validatePuzzle, sma, computeR,
-    centsR, dayR, addR, emptyStats, recordDay, recordRound, repairZeroDays, statsFromDays, statsSummary, visibleStreak,
-    sanitizeStoredState,
+    PUZZLE_VERSION, PUZZLE_SERIES,
+    stockholmDayIndex, puzzleFileIndex, puzzleLocation, puzzleUrl, validatePuzzle,
+    sma, priceBounds, computeR,
+    centsR, dayR, addR, emptyStats, recordDay, recordRound, repairZeroDays,
+    statsFromDays, statsSummary, visibleStreak, sanitizeStoredState,
   };
 
   if (typeof module === "object" && module.exports) module.exports = api;
