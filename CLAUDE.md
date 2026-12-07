@@ -7,27 +7,32 @@ egenhostat Python/SQLite-API för leaderboarden. Full beskrivning i README.md.
 
 - `pipeline/` — Python-skript som körs EN gång lokalt för att generera pussel.
   Kräver `rawdata-bundle.pkl` (skapas av `fetch_data.py`, gitignorerad;
-  äldre `rawdata.pkl` + `categories.pkl` stöds). Determinism:
-  seed 42, samma rådata → samma 1825 pussel.
-- `docs/` — webbklienten (vanilla JS + självhostad Plotly, ingen byggkedja).
+  äldre `rawdata.pkl` + `categories.pkl` stöds). Seed 42 ger samma
+  1825 pussel för samma rådata och publiceringshistorik.
+- `docs/` — webbklienten (vanilla JS + egen SVG-diagramritare i `docs/chart.js`,
+  inga externa beroenden, ingen byggkedja).
 - `server/` — leaderboard-API med Pythons standardbibliotek och SQLite.
 - `compose.yaml` + `Caddyfile` — egenhostad drift på localhost:8137; Tailscale
   Funnel publicerar porten med HTTPS på Funnel-port 10000.
-- Epoch: 2026-07-05 = Chartle #1. Runda r på dag d laddar
-  `puzzles/{(d*5 + r) % 1825}.json?v=PUZZLE_VERSION`. Ändra ALDRIG epoch eller
-  pusselordningen efter lansering — då får spelare om-numrerade/upprepade
-  pussel. `build_puzzles.py` vägrar därför skriva över ett befintligt set utan
-  `CHARTLE_ALLOW_REBUILD=1`, och skriver via staging-katalog.
+- Epoch: 2026-07-05 = Chartle #1. Runda r på dag d laddar via `PUZZLE_SERIES` i
+  `docs/game.js` (`puzzles/{(d*5 + r) % 1825}.json?v=PUZZLE_VERSION` under år 1;
+  lägg till `{ dir: "puzzles-v2", count: 1825, version: 1 }` för år 2 utan att
+  röra v1). Ändra ALDRIG epoch eller pusselordningen efter lansering — då får
+  spelare om-numrerade/upprepade pussel. `build_puzzles.py` vägrar därför skriva
+  över ett befintligt set utan `CHARTLE_ALLOW_REBUILD=1`, och skriver via
+  staging-katalog. Bygg nästa serie med `--output` och kontrollera exporten med
+  `--check` enligt README.
 - **PUZZLE_VERSION** i `docs/game.js` ingår i varje pussel-URL eftersom Caddy
-  cachar `/puzzles/*` som `immutable` och service workern cache-first. Bumpa
-  den vid varje ändring av en publicerad pusselfil, annars fortsätter
-  installerade klienter spela den gamla filen. `repair_splits.py --apply`
-  kräver `CHARTLE_ALLOW_INPLACE_REPAIR=1` och påminner om bumpen.
-- **Frontendversionen** (`?v=` i `index.html`, `APP_SHELL` och `CACHE` i
-  `service-worker.js`) måste vara samma nummer. `tests/test_contract.py`
-  vaktar det. Service workern är network-first för HTML/JS/CSS och
-  cache-first bara för pussel och vendor — annars fastnar en installerad app
-  på förra deployens kod.
+  cachar `/puzzles/*` (och `/puzzles-v*/*`) som `immutable` och service workern
+  cache-first i `ASSET_CACHE`. Bumpa den vid varje ändring av en publicerad
+  pusselfil, annars fortsätter installerade klienter spela den gamla filen.
+  `repair_splits.py --apply` kräver `CHARTLE_ALLOW_INPLACE_REPAIR=1` och påminner
+  om bumpen.
+- **Frontendversionen** (`?v=` i `index.html`, `APP_SHELL` och `SHELL_CACHE` i
+  `service-worker.js`) måste vara samma nummer. `tests/test_contract.py` vaktar
+  det. Cachen är delad i `SHELL_CACHE` (network-first för HTML/JS/CSS) och
+  `ASSET_CACHE` (cache-first för pussel och ikoner) — då överlever cachade
+  pussel vanliga frontend-deployer samtidigt som ny kod slår igenom direkt.
 - **Dygnsgränsen är Europe/Stockholm**, inte klientens lokala tid. Både
   `docs/game.js` (`stockholmDayIndex`) och `server/app.py`
   (`current_puzzle_no`) räknar så — ändras den ena måste den andra följa med.
@@ -44,7 +49,7 @@ egenhostat Python/SQLite-API för leaderboarden. Full beskrivning i README.md.
 - **MA10/MA20 räknas klientsidan** i `game.js` (`sma()`), inte i pusseldatan.
   Måste beräknas på `puzzle.c.slice(0, n)` — aldrig hela serien — annars läcker
   medelvärdet framtida candles under de 10 utspelningsdagarna. Första
-  (period-1) punkterna är `null` så Plotly inte ritar en ofullständig linje.
+  (period-1) punkterna är `null` så diagrammet inte ritar en ofullständig linje.
 - **Facit är base64-kodat** i `meta`-fältet — medveten lätt obfuskering,
   ingen säkerhet.
 - **Två separata tak på poängen.** `MAX_R` i `docs/game.js` kapar varje runda
@@ -55,12 +60,14 @@ egenhostat Python/SQLite-API för leaderboarden. Full beskrivning i README.md.
   med cachad app.js från före capen kan fortfarande räkna fram 251R, och att
   avvisa den med 400 vore att straffa någon för vår deploy. Ändras `MAX_DAY_R`
   byggs `scores` om vid start; SQLite kan inte ALTER:a en CHECK-constraint.
-- **localStorage-schema** versioneras med `state.v` (nu 3). Bumpa versionen
-  och skriv migrering i `loadState`-blocket om schemat ändras.
-  v3 lade till `state.stats` (aggregerad statistik) och `ticker`/`year` per
-  runda. `state.stats` **måste** aggregeras vid varje avslutad dag — det går
-  inte att räkna om ur `state.days`, som `pruneDays` kapar till 30 dagar.
-  Migreringen från v2 körs därför före `pruneDays`.
+- **localStorage-schema v4.** `docs/storage.js` importerar den äldre nyckeln
+  `chartle` vid första start. Ändra sparningen via `ChartleStorage.update` så
+  att läsning, rundkontroll och skrivning delar samma lås i alla flikar.
+  `chartle-v4` rymmer livstidsstatistik och de senaste 30 speldagarna.
+  Migreringen bevarar totalsumman och rättar felräknade nolldagar i kvarvarande
+  historik. `visibleStreak` beräknas vid visning utan att skriva över
+  `state.streak` på disk. Nya rundor lagrar även `long5R` för jämförelsen i
+  dagssummeringen.
 - **Avnoterade tickers**: yfinance tappar historik när bolag avnoteras
   (WBA → ersatt med KHC, SQ → XYZ). Kör om `fetch_data.py` med ersättare om
   fler försvinner. Skriptet avbryter om <90 % av tickerna ger data, så en

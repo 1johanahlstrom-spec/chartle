@@ -13,16 +13,17 @@ Monday 1987 till dot-com och 2020-talet.
 
 ```
 pipeline/           Python-skript som körs EN gång lokalt
-  fetch_data.py     Steg 1: hämtar dagsdata 1962–2024 för 85 tickers (yfinance)
-  build_puzzles.py  Steg 2–4: väljer 1825 fönster, normaliserar, skriver JSON
+  fetch_data.py     Steg 1: hämtar dagsdata från 1962 för 85 tickers (yfinance)
+  build_puzzles.py  Steg 2–4: väljer 1825 fönster, validerar, normaliserar, skriver JSON
   repair_splits.py  Lagar pussel där yfinance missat en split
-docs/                Hela spelets webbklient
+docs/                Hela spelets webbklient (inga externa beroenden)
   index.html
   style.css
-  game.js           Ren spellogik (dygnsgräns, pusselval, SMA, R) — testad
-  app.js            DOM, chart, spelflöde, leaderboard
+  game.js           Ren spellogik (dygnsgräns, pusselval, serier, SMA, R) — testad
+  chart.js          Lättviktig SVG-diagramritare (candlesticks, volym, MA, stopp)
+  storage.js        Migrering och synkroniserat sparande mellan flikar
+  app.js            DOM, spelflöde, rundgranskning, leaderboard
   config.js
-  vendor/           Plotly, självhostad (inget CDN)
   puzzles/          1825 st JSON-filer (~2,4 kB styck, ~4,3 MB totalt)
 server/              Litet leaderboard-API (Python + SQLite)
 tests/               node --test för spellogiken, unittest för API och pusseldata
@@ -61,15 +62,18 @@ python3 -m http.server 8137
 # öppna http://localhost:8137
 ```
 
-Övningsläge (påverkar inte streak): `http://localhost:8137/?p=42` laddar pussel 42.
-Nås också från knappen "Träna på ett slumpat chart" i dagssummeringen.
+Välj **Prova en övningsrunda** före dagens första beslut eller träna från
+dagssummeringen. Slumpningen hoppar över dagens fem diagram. Efter facit kan du
+välja ett nytt diagram eller prova ett annat beslut på samma diagram.
+En direktlänk som `http://localhost:8137/?p=42` öppnar övningspussel 42.
 
 ### Installera som app
 
 Chartle har ett webbappmanifest, en egen ikon och offline-stöd. Service workern
-hämtar HTML, egen JS/CSS och manifestet från nätet först (cachen är reserv när
-nätet är borta), medan pussel och Plotly som är oföränderliga cachas först. Då
-slår en deploy igenom direkt i en installerad app i stället för att fastna på
+delar upp cachen i två: HTML, egen JS/CSS och manifestet hämtas från nätet först
+(`SHELL_CACHE`, cachen är reserv när nätet är borta), medan oföränderliga pussel
+och ikoner cachas först i `ASSET_CACHE` så de överlever vanliga frontend-deployer.
+Då slår en deploy igenom direkt i en installerad app i stället för att fastna på
 förra versionens `app.js`. På Firefox för
 Android: öppna Chartle över HTTPS, välj menyn och tryck **Installera** eller
 **Lägg till på startskärmen**. På Firefox för Windows 143 eller senare finns
@@ -81,21 +85,29 @@ Tangentbord: <kbd>L</kbd> long, <kbd>S</kbd> short, <kbd>A</kbd> avstå,
 <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> stop 2/5/8 %, mellanslag hoppar över
 utspelningen, <kbd>Enter</kbd> går vidare.
 
-## Bygga om pusslen
+## Bygga och kontrollera nästa pusselbank
 
 ```bash
 python3 -m venv venv
 ./venv/bin/pip install -r pipeline/requirements.txt
 cd pipeline
 ../venv/bin/python fetch_data.py      # laddar ner rådata → rawdata-bundle.pkl
-../venv/bin/python build_puzzles.py   # skriver 1825 JSON till docs/puzzles/
+../venv/bin/python build_puzzles.py --output ../puzzles-next
+python3 build_puzzles.py --check ../puzzles-next
 ```
 
-Deterministiskt: samma rådata ger alltid samma 1825 pussel (seed 42).
-Generatorns mål är 750 long / 450 short / 625 avstå. Det publicerade setet är
-751 long / 449 short / 625 neutral efter att pussel 1480 korrigerades från ett
-felaktigt short-facit till long. Nästa generation förbjuder dessutom överlapp
-mellan 70-dagarsfönster från samma ticker.
+Samma rådata och publiceringshistorik ger samma urval (seed 42).
+Det publicerade v1-setet är 751 long / 449 short / 625 neutral efter att pussel
+1480 korrigerades från ett felaktigt short-facit till long. Nästa serie (v2) har
+en jämnare fördelning (625 long / 550 short / 650 neutral), kapad svansvikt i
+kvalitetspoängen samt inbyggd split- och OHLCV-kontroll direkt vid kandidatvalet.
+Generatorn utesluter hela perioden från första synliga dagen till sista
+utfallsdagen för varje tidigare pussel i samma ticker.
+Den läser `docs/puzzles` och versionskatalogerna `docs/puzzles-vN` automatiskt.
+Ange ytterligare arkiv med `--published SÖKVÄG`, en gång per arkiv. Samma
+kontroll körs på de färdigskrivna filerna före katalogbytet och med `--check`.
+Två intervall som delar en enda handelsdag räknas som överlapp. Lägg sedan till
+den nya serien i `PUZZLE_SERIES` i `docs/game.js` utan att röra v1.
 
 **Publicerade pussel är oföränderliga.** Caddy cachar `/puzzles/*` i ett år som
 `immutable` och service workern använder cache-first för samma filer. Ändrar du
@@ -115,7 +127,8 @@ URL:en blir ny. `repair_splits.py --apply` vägrar annars utan
 - **Dygnet bryts vid midnatt i Europe/Stockholm**, inte i enhetens lokala tid.
   Annars skulle spelare i olika tidszoner få olika pussel samma dag och
   leaderboardens "idag" blanda ihop kalenderdygn. Servern räknar dagen på
-  samma sätt och avvisar inskick för dagar som inte inträffat än.
+  samma sätt och avvisar inskick för dagar som inte inträffat än. En flik
+  som passerar midnatt visar en länk till den nya speldagen.
 - **Innehållet räcker 365 dagar.** Från 2027-07-05 börjar pusslen om från
   början i samma ordning, och spelet visar en notis om det. Bygg ut i god tid.
 - **Anonymisering**: priser indexeras så sista synliga close = 100, volym så
@@ -128,15 +141,22 @@ URL:en blir ny. `repair_splits.py --apply` vägrar annars utan
   utan cap ger ett 2 %-stopp på GME-squeezen 2021-02-23 +224,5R, och ett gap
   ned genom stoppen -31,2R. Capen är symmetrisk och klipper bara svansen —
   3,1 % av alla kombinationer ligger över +10R, 0,19 % under -10R.
-- **Poäng & streak**: lagras i localStorage. Dagens poäng = summan av de fem
-  rundornas R. Dag med totalt R ≥ 0 förlänger streaken, förlust eller missad
+- **Poäng och streak** sparas lokalt. Varje beslut sparas en gång per dag och
+  rundnummer även när flera flikar spelar samtidigt. Dagens poäng summeras i
+  hundradelar av R. En dag med totalt R ≥ 0 förlänger streaken, förlust eller missad
   dag nollar den. Σ i headern är ackumulerad R över alla spelade dagar.
 - **Statistik** (📊 i headern): spelade dagar, andel positiva dagar, snitt-R
   per dag, bästa dag, längsta streak och träffprocent per riktning. Siffrorna
   aggregeras i `state.stats` när en dag spelats klart, eftersom `state.days`
   bara behåller de 30 senaste dagarna.
-- **Rundhistorik**: dagssummeringen listar de fem rundorna med ticker, år,
-  val och R — så att emoji-raden går att lära sig något av.
+- **Facit och jämförelse.** Redan före beslut förhandsvisas vald stoppnivå i
+  diagrammet och Y-axeln ser till att stoppen aldrig klipps ur bild. En vertikal
+  skiljelinje markerar beslutsdagen och en diamant markerar utgångskursen.
+  Facit förklarar vilken dag positionen stängdes och hur priset gav rundans R.
+  Dagssummeringen visar de fem rundorna (klickbara för eftergranskning i
+  diagrammet) och skillnaden mot att välja Long med 5 % stopp i varje runda.
+  Jämförelsen sparas tillsammans med nya rundor så att den också går att läsa
+  offline.
 
 ## Leaderboard
 
@@ -152,8 +172,12 @@ Tre flikar, alla med 25 rader:
 | Flik | Endpoint | Innehåll |
 |---|---|---|
 | Idag | `/api/leaderboard/today?day=N` | Dagens ställning |
-| 30 dagar | `/api/leaderboard/total` | Summa R över `LEADERBOARD_WINDOW_DAYS` |
+| 30 dagar | `/api/leaderboard/total` | Summa R (hundradelar) över `LEADERBOARD_WINDOW_DAYS` |
 | Snitt | `/api/leaderboard/average` | Snitt-R per dag, kräver `MIN_DAYS_FOR_AVERAGE` |
+
+Med `?with_rank=1` och `X-Player-Id` returneras även spelarens egen placering
+och totalt antal spelare, så den egna platsen visas under tabellen även utanför
+topp 25.
 
 Fönstret finns för att en enskild lyckoträff ska blekna i stället för att låsa
 listan permanent, och snittfliken för att belöna jämnhet framför antal spelade
@@ -221,8 +245,8 @@ docker compose up -d --build
 ```
 
 Releasekontroll: kör `./tests/run.sh`, kontrollera `docker compose config`, ta
-en databasbackup, bumpa `?v=` i `docs/index.html` **och** `CACHE`/`APP_SHELL` i
-`docs/service-worker.js` till samma nummer vid frontendändringar, deploya och
+en databasbackup, bumpa `?v=` i `docs/index.html` **och** `SHELL_CACHE`/`APP_SHELL`
+i `docs/service-worker.js` till samma nummer vid frontendändringar, deploya och
 verifiera `/api/health`. `tests/test_contract.py` failar om versionerna glider
 isär. Containerbilder och GitHub Actions är låsta till digest/SHA; Dependabot
 föreslår månatliga uppdateringar.
@@ -238,11 +262,12 @@ statiska och ligger i git — databasen gör det inte.
 
 Skriptet använder `VACUUM INTO`, inte `docker cp` av `chartle.db`: SQLite kör
 i WAL-läge, så färska inskick ligger i `chartle.db-wal` och en kopia av bara
-huvudfilen kan sakna de senaste dagarnas resultat. Det verifierar att kopian
-går att läsa, roterar bort allt äldre än 14 backuper till `~/chartle-backup/`,
-och rör kvittofilen `.senast-lyckad` sist — dess tidsstämpel är därför ett
-ärligt svar på "när lyckades backupen senast?".
-Varje backup kör även `PRAGMA integrity_check` innan den godkänns.
+huvudfilen kan sakna de senaste dagarnas resultat. Det sätter `chmod 600` på
+backupfilen, verifierar att kopian går att läsa med `PRAGMA integrity_check`,
+synkar valfritt offsite om `OFFSITE_TARGET` är satt (via `rsync`), roterar bort
+allt äldre än 14 backuper till `~/chartle-backup/`, och rör kvittofilen
+`.senast-lyckad` sist — dess tidsstämpel är därför ett ärligt svar på "när
+lyckades backupen senast?".
 
 Installerad i crontab:
 

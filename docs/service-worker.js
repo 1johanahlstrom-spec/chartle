@@ -1,58 +1,66 @@
-// Cacheversionen MÅSTE matcha ?v= i index.html. tests/test_contract.py vaktar
+// Skalversionen MÅSTE matcha ?v= i index.html. tests/test_contract.py vaktar
 // att de inte glider isär — en glömd bump är annars osynlig tills någon kör
 // gammal kod mot ett nytt API.
-const CACHE = "chartle-v9";
+//
+// Cachen är delad i två: SHELL_CACHE förnyas vid varje frontend-deploy, medan
+// ASSET_CACHE behåller oföränderliga pussel och ikoner mellan deployer.
+const SHELL_CACHE = "chartle-shell-v11";
+const ASSET_CACHE = "chartle-assets-v1";
 const APP_SHELL = [
   "./",
-  "style.css?v=9",
-  "config.js?v=9",
-  "game.js?v=9",
-  "app.js?v=9",
-  "pwa.js?v=9",
+  "style.css?v=11",
+  "config.js?v=11",
+  "game.js?v=11",
+  "chart.js?v=11",
+  "storage.js?v=11",
+  "app.js?v=11",
+  "pwa.js?v=11",
   "favicon.svg",
   "icon-192.png",
   "icon-512.png",
   "manifest.webmanifest",
-  "vendor/plotly-2.35.2.min.js",
 ];
 
-async function networkFirst(request) {
+const PUZZLE_PATH = /^\/puzzles(?:-v\d+)?\/\d+\.json$/;
+
+async function networkFirst(request, cacheName, cacheKey = request) {
   try {
     const response = await fetch(request);
     if (response.ok) {
-      const cache = await caches.open(CACHE);
+      const cache = await caches.open(cacheName);
       // En full kvot ska inte göra ett lyckat nätvarv till ett fel — spelet
       // fungerar även om just den här filen inte kunde sparas offline.
-      await cache.put(request, response.clone()).catch(() => {});
+      await cache.put(cacheKey, response.clone()).catch(() => {});
     }
     return response;
   } catch (error) {
-    const cached = await caches.match(request);
+    const cached = await caches.match(cacheKey);
     if (cached) return cached;
     throw error;
   }
 }
 
-async function cacheFirst(request) {
+async function cacheFirst(request, cacheName) {
   const cached = await caches.match(request);
   if (cached) return cached;
   const response = await fetch(request);
   if (response.ok) {
-    const cache = await caches.open(CACHE);
+    const cache = await caches.open(cacheName);
     await cache.put(request, response.clone()).catch(() => {});
   }
   return response;
 }
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(APP_SHELL)));
+  event.waitUntil(caches.open(SHELL_CACHE).then((cache) => cache.addAll(APP_SHELL)));
   self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
+  const keep = new Set([SHELL_CACHE, ASSET_CACHE]);
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+      .then((keys) => Promise.all(keys.filter((key) => !keep.has(key)).map((key) => caches.delete(key))))
       .then(() => self.clients.claim())
   );
 });
@@ -64,17 +72,18 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;
 
-  // HTML hämtas från nätet först så en deploy syns direkt. Vid avbrott finns
-  // det senast installerade appskalet kvar.
+  // HTML hämtas från nätet först så en deploy syns direkt. Svaret lagras
+  // alltid under "./" så att övningslänkar (?p=N) inte fyller cachen med
+  // hundratals dubbletter av samma index.html.
   if (request.mode === "navigate") {
-    event.respondWith(networkFirst(request).catch(() => caches.match("./")));
+    event.respondWith(networkFirst(request, SHELL_CACHE, "./").catch(() => caches.match("./")));
     return;
   }
 
-  // Pussel och vendor-filer är oföränderliga under sin URL (pusslen är
-  // versionsstämplade med ?v=, se game.js) och kan därför cachas först.
-  if (url.pathname.startsWith("/puzzles/") || url.pathname.startsWith("/vendor/")) {
-    event.respondWith(cacheFirst(request));
+  // Pussel är oföränderliga under sin versions-URL (?v=, se game.js) och kan
+  // därför cachas separat så att de överlever vanliga frontend-deployer.
+  if (PUZZLE_PATH.test(url.pathname)) {
+    event.respondWith(cacheFirst(request, ASSET_CACHE));
     return;
   }
 
@@ -82,12 +91,12 @@ self.addEventListener("fetch", (event) => {
   // att köra förra deployens app.js fast Caddy svarar no-cache. Nätet först,
   // cachen bara som reserv när nätet är borta.
   if (/\.(?:js|css)$/.test(url.pathname) || url.pathname === "/manifest.webmanifest") {
-    event.respondWith(networkFirst(request));
+    event.respondWith(networkFirst(request, SHELL_CACHE));
     return;
   }
 
   // Ikoner, favicon och annat statiskt.
-  event.respondWith(cacheFirst(request));
+  event.respondWith(cacheFirst(request, ASSET_CACHE));
 });
 
 // Klienten skickar dagens fem URL:er efter registrering. Då går hela dagens
@@ -100,7 +109,7 @@ self.addEventListener("message", (event) => {
       const url = new URL(raw, scope);
       // Query-strängen (pusselsetets version) behålls med flit: annars
       // förhämtas en annan URL än app.js faktiskt hämtar.
-      return url.origin === scope.origin && /^\/puzzles\/\d+\.json$/.test(url.pathname)
+      return url.origin === scope.origin && PUZZLE_PATH.test(url.pathname)
         ? [url.href]
         : [];
     } catch {
@@ -108,6 +117,6 @@ self.addEventListener("message", (event) => {
     }
   });
   // Ett trasigt pussel får inte hindra de övriga fyra från att bli offlinebara.
-  event.waitUntil(caches.open(CACHE).then((cache) =>
+  event.waitUntil(caches.open(ASSET_CACHE).then((cache) =>
     Promise.allSettled(urls.map((url) => cache.add(url)))));
 });

@@ -69,15 +69,37 @@ test("skräpindex ger alltid ett giltigt pussel, aldrig NaN", () => {
   }
 });
 
-test("pussel-URL:en är versionsstämplad så cachen kan invalideras", () => {
+test("pussel-URL:en är versionsstämplad och stödjer flera årsserier", () => {
   // Caddy cachar /puzzles/* som immutable och service workern cache-first.
-  // Utan versionsparameter skulle en lagad pusselfil aldrig nå installerade
-  // klienter, hur många deployer som helst.
   assert.match(String(game.PUZZLE_VERSION), /^\d+$/);
   assert.strictEqual(game.puzzleUrl(0), `puzzles/0.json?v=${game.PUZZLE_VERSION}`);
-  // Samma modulo-skydd som puzzleFileIndex: skräp och årsvarvning.
   assert.strictEqual(game.puzzleUrl(TOTAL_PUZZLES), `puzzles/0.json?v=${game.PUZZLE_VERSION}`);
   assert.strictEqual(game.puzzleUrl(NaN), `puzzles/0.json?v=${game.PUZZLE_VERSION}`);
+
+  // Två årsserier: år 1 ligger i puzzles/ (0..1824) och år 2 i puzzles-v2/ (0..1824)
+  // utan att gamla pusselindex ändras.
+  const twoYears = [
+    { dir: "puzzles", count: 1825, version: 1 },
+    { dir: "puzzles-v2", count: 1825, version: 2 },
+  ];
+  assert.strictEqual(game.puzzleUrl(0, twoYears), "puzzles/0.json?v=1");
+  assert.strictEqual(game.puzzleUrl(1824, twoYears), "puzzles/1824.json?v=1");
+  assert.strictEqual(game.puzzleUrl(1825, twoYears), "puzzles-v2/0.json?v=2");
+  assert.strictEqual(game.puzzleUrl(3649, twoYears), "puzzles-v2/1824.json?v=2");
+  assert.strictEqual(game.puzzleUrl(3650, twoYears), "puzzles/0.json?v=1");
+});
+
+test("priceBounds håller alltid stoppnivån synlig i diagrammet", () => {
+  const flat = makePuzzle([{ o: 100, h: 101, l: 99, c: 100 }]);
+  // Förhandsvisning av 8 % stopp på en lugn chart (99–101) ska expandera Y-axeln.
+  const preview = game.priceBounds(flat, 60, { previewStop: 8 });
+  assert.ok(preview.min < 92, `min ${preview.min} ska ligga under 92`);
+  assert.ok(preview.max > 108, `max ${preview.max} ska ligga över 108`);
+  // Efter beslut inkluderas den valda sidans stopp.
+  const longBounds = game.priceBounds(flat, 61, { choice: "long", stopPct: 8 });
+  assert.ok(longBounds.min < 92);
+  const shortBounds = game.priceBounds(flat, 61, { choice: "short", stopPct: 8 });
+  assert.ok(shortBounds.max > 108);
 });
 
 test("pusselkontraktet validerar alla serier och candles", () => {
@@ -195,6 +217,43 @@ test("en dag på exakt 0R räknas som positiv — samma tröskel som streaken", 
   game.recordDay(stats, makeDay([1, -1]), 1);
   assert.strictEqual(stats.positiveDays, 1);
   assert.strictEqual(stats.bestDay, 0);              // 0, inte null
+});
+
+test("Chartle #2 summeras i hundradelar och kan bara avslutas en gång", () => {
+  const state = { days: {}, stats: game.emptyStats(), totalR: 7.13, lastPlayedDay: 0, streak: 2 };
+  const rounds = makeDay([0.30, 0.35, 0.35, -1, 0]);
+  assert.equal(game.recordRound(state, 1, 2, rounds[2]), false);
+  rounds.forEach((round, i) => {
+    assert.equal(game.recordRound(state, 1, i, round), true);
+    assert.equal(game.recordRound(state, 1, i, round), false);
+  });
+  assert.equal(game.dayR(state.days[2]), 0);
+  assert.equal(state.streak, 3);
+  assert.equal(state.stats.positiveDays, 1);
+  assert.equal(state.stats.days, 1);
+  assert.equal(state.totalR, 7.13);
+});
+
+test("en felräknad v3-nolldag kan rättas utan att tappa äldre livstidsstatistik", () => {
+  const stats = { ...game.emptyStats(), days: 60, positiveDays: 40, maxStreak: 11 };
+  const state = { stats, streak: 0, lastPlayedDay: 16, days: {
+    16: { rounds: makeDay([1, 1, 1, 1, 1]) },
+    17: { rounds: makeDay([0.30, 0.35, 0.35, -1, 0]) },
+  } };
+  game.repairZeroDays(state);
+  assert.equal(state.stats.positiveDays, 41);
+  assert.equal(state.streak, 2);
+  assert.equal(state.stats.maxStreak, 11);
+});
+
+test("facit anger samma handelsdag och pris som användes i poängräkningen", () => {
+  const moves = makePuzzle([{ o: 101, h: 103, l: 99, c: 102 }, { o: 90, h: 110, l: 85, c: 108 }]);
+  const long = game.computeR(moves, "long", 5);
+  const short = game.computeR(moves, "short", 5);
+  assert.deepEqual([long.exitIndex, long.exitPrice, long.reason, long.r], [61, 90, "gap", -2]);
+  assert.deepEqual([short.exitIndex, short.exitPrice, short.reason, short.r], [61, 105, "stop", -1]);
+  const end = game.computeR(makePuzzle([{ o: 100, h: 150, l: 99, c: 140 }]), "long", 2);
+  assert.deepEqual([end.exitIndex, end.exitPrice, end.reason, end.rawR, end.r], [60, 140, "close", 20, 10]);
 });
 
 test("riktningsstatistiken räknar träffar och snitt per val", () => {

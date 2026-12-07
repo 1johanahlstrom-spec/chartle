@@ -1,7 +1,7 @@
 {
   "private": true,
   "scripts": {
-    "test:e2e": "node tests/test_e2e.js"
+    "test:e2e": "node tests/test_e2e.js && node tests/test_sessions.js"
   },
   "devDependencies": {
     "puppeteer": "25.4.0"

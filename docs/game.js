@@ -6,15 +6,23 @@
 
   const EPOCH_DAYS = Math.floor(Date.UTC(2026, 6, 5) / 86400000);  // 2026-07-05 = Chartle #1
   const ROUNDS = 5;
-  const TOTAL_PUZZLES = 1825;                       // 5 pussel/dag × 365 dagar
-  const DAYS_OF_CONTENT = TOTAL_PUZZLES / ROUNDS;   // 365 dagar innan pusslen börjar om
   const ENTRY = 100;                                // normaliserat: sista synliga close = 100
 
-  // Pusselsetets version. Den ingår i varje pussel-URL (?v=N) eftersom
-  // Caddy och service workern cachas hårt/evigt. Ändras en publicerad
-  // pusselfil — t.ex. av repair_splits.py — måste versionen bumpas, annars
-  // fortsätter gamla webbläsare att spela den gamla filen från cachen.
+  // Pusselsetets version för den första serien. Den ingår i varje pussel-URL
+  // (?v=N) eftersom Caddy och service workern cachas hårt/evigt. Ändras en
+  // publicerad pusselfil — t.ex. av repair_splits.py — måste versionen bumpas,
+  // annars fortsätter gamla webbläsare att spela den gamla filen från cachen.
   const PUZZLE_VERSION = 1;
+
+  // Publicerade pusselbanker i kronologisk ordning. Lägg till nästa års bank
+  // som en ny post (t.ex. { dir: "puzzles-v2", count: 1825, version: 1 })
+  // utan att ändra befintliga rader — då slipper gamla dagar numreras om.
+  const PUZZLE_SERIES = Object.freeze([
+    Object.freeze({ dir: "puzzles", count: 1825, version: PUZZLE_VERSION }),
+  ]);
+
+  const TOTAL_PUZZLES = PUZZLE_SERIES.reduce((sum, series) => sum + series.count, 0);
+  const DAYS_OF_CONTENT = TOTAL_PUZZLES / ROUNDS;   // 365 dagar innan pusslen börjar om
 
   // Tak per runda. R har annars ingen gräns åt något håll — nämnaren är
   // stoppavståndet, så ett 2 %-stopp på GME-squeezen 2021-02-23 ger +224.5R
@@ -31,6 +39,11 @@
     return Math.max(-MAX_R, Math.min(MAX_R, r));
   }
 
+  // En runda sparas i hundradels R. Summera i heltal även för äldre sparningar.
+  const centsR = (r) => Math.round(r * 100);
+  const dayR = (day) => day.rounds.reduce((sum, round) => sum + centsR(round.r), 0) / 100;
+  const addR = (a, b) => (centsR(a) + centsR(b)) / 100;
+
   // Dygnet bryts vid midnatt i Europe/Stockholm — ALDRIG i enhetens lokala tid.
   // Annars får spelare i olika tidszoner olika pussel samma dag, och
   // leaderboardens "idag" blandar ihop kalenderdygn.
@@ -44,23 +57,39 @@
     return days - EPOCH_DAYS;
   }
 
-  // Modulo som alltid landar i 0..TOTAL_PUZZLES-1, även för negativa tal
+  // Modulo som alltid landar i 0..total-1, även för negativa tal
   // (felställd klocka före epoken) och skräp (?p=abc → NaN).
-  function puzzleFileIndex(raw) {
+  function puzzleFileIndex(raw, total = TOTAL_PUZZLES) {
     if (!Number.isFinite(raw)) return 0;
-    return ((Math.trunc(raw) % TOTAL_PUZZLES) + TOTAL_PUZZLES) % TOTAL_PUZZLES;
+    return ((Math.trunc(raw) % total) + total) % total;
+  }
+
+  // Slår upp vilken pusselbank (katalog, lokal filindex, version) ett globalt
+  // pusselnummer pekar på. Förberedelse för år 2 (puzzles-v2/) utan omnumrering.
+  function puzzleLocation(raw, seriesList = PUZZLE_SERIES) {
+    const total = seriesList.reduce((sum, series) => sum + series.count, 0);
+    let offset = puzzleFileIndex(raw, total);
+    for (const series of seriesList) {
+      if (offset < series.count) {
+        return { dir: series.dir, index: offset, version: series.version };
+      }
+      offset -= series.count;
+    }
+    const first = seriesList[0];
+    return { dir: first.dir, index: 0, version: first.version };
   }
 
   // Enda stället som bygger en pussel-URL. app.js hämtar rundor härifrån och
   // pwa.js förhämtar dagens fem — annars kunde de två glida isär och ladda
   // olika versioner av samma pussel.
-  function puzzleUrl(raw) {
-    return `puzzles/${puzzleFileIndex(raw)}.json?v=${PUZZLE_VERSION}`;
+  function puzzleUrl(raw, seriesList = PUZZLE_SERIES) {
+    const loc = puzzleLocation(raw, seriesList);
+    return `${loc.dir}/${loc.index}.json?v=${loc.version}`;
   }
 
-  // Validera hela kontraktet innan data når Plotly eller poänglogiken. Filerna
-  // är statiska, men en ofullständig deploy ska ge ett begripligt laddfel i
-  // stället för en krasch flera funktionsanrop senare.
+  // Validera hela kontraktet innan data når diagrammet eller poänglogiken.
+  // Filerna är statiska, men en ofullständig deploy ska ge ett begripligt
+  // laddfel i stället för en krasch flera funktionsanrop senare.
   function validatePuzzle(puzzle) {
     if (!puzzle || typeof puzzle !== "object") throw new Error("Pusslet är inte ett objekt");
     if (!Number.isInteger(puzzle.visible) || puzzle.visible < 1)
@@ -87,7 +116,7 @@
 
   // Glidande medelvärde (SMA) på close. Måste matas med de redan visade
   // candlesen — aldrig hela serien — annars läcker framtida data. De första
-  // (period-1) punkterna blir null → Plotly ritar ingen ofullständig linje.
+  // (period-1) punkterna blir null → diagrammet ritar ingen ofullständig linje.
   function sma(closes, period) {
     const out = [];
     let sum = 0;
@@ -99,6 +128,31 @@
     return out;
   }
 
+  // Beräkna prisaxelns spann så att varken candles, entry eller vald stoppnivå
+  // klipps ur bild (varken vid förhandsvisning före beslut eller under utspelning).
+  function priceBounds(puzzle, n, options = {}) {
+    const { choice = null, stopPct = null, previewStop = null } = options;
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < n; i++) {
+      if (puzzle.l[i] < min) min = puzzle.l[i];
+      if (puzzle.h[i] > max) max = puzzle.h[i];
+    }
+    if (choice === "long" && Number.isFinite(stopPct) && stopPct > 0) {
+      min = Math.min(min, ENTRY - stopPct);
+      max = Math.max(max, ENTRY);
+    } else if (choice === "short" && Number.isFinite(stopPct) && stopPct > 0) {
+      max = Math.max(max, ENTRY + stopPct);
+      min = Math.min(min, ENTRY);
+    } else if (choice === null && Number.isFinite(previewStop) && previewStop > 0) {
+      min = Math.min(min, ENTRY - previewStop);
+      max = Math.max(max, ENTRY + previewStop);
+    }
+    const span = Math.max(max - min, 1);
+    const pad = span * 0.08;
+    return { min: min - pad, max: max + pad };
+  }
+
   // R-multipel. Long: stop under entry. Gap förbi stoppen fylls på open, så
   // sämre än -1R kan hända — precis som på riktigt. Ingen stop träffad → exit
   // på sista utfallsdagens close. R = resultat / risk.
@@ -106,22 +160,21 @@
     if (!["long", "short", "pass"].includes(choice)) throw new Error("Ogiltigt val");
     if (!Number.isFinite(stopPct) || stopPct <= 0) throw new Error("Ogiltig stop-nivå");
     if (choice === "pass") return { r: 0, stopped: false };
-    const risk = stopPct;
-    const stopLevel = choice === "long" ? ENTRY - risk : ENTRY + risk;
-
+    const sign = choice === "long" ? 1 : -1;
+    const stopLevel = ENTRY - sign * stopPct;
+    const exit = (index, price, reason) => {
+      const rawR = sign * (price - ENTRY) / stopPct;
+      return { r: capR(rawR), rawR, stopped: reason !== "close",
+        exitIndex: index, exitPrice: price, reason };
+    };
     for (let i = puzzle.visible; i < puzzle.o.length; i++) {
-      if (choice === "long" && puzzle.o[i] <= stopLevel)
-        return { r: capR((puzzle.o[i] - ENTRY) / risk), stopped: true };
-      if (choice === "long" && puzzle.l[i] <= stopLevel)
-        return { r: -1, stopped: true };
-      if (choice === "short" && puzzle.o[i] >= stopLevel)
-        return { r: capR((ENTRY - puzzle.o[i]) / risk), stopped: true };
-      if (choice === "short" && puzzle.h[i] >= stopLevel)
-        return { r: -1, stopped: true };
+      const open = puzzle.o[i];
+      if (choice === "long" ? open < stopLevel : open > stopLevel) return exit(i, open, "gap");
+      if (choice === "long" ? puzzle.l[i] <= stopLevel : puzzle.h[i] >= stopLevel)
+        return exit(i, stopLevel, "stop");
     }
-    const finalClose = puzzle.c[puzzle.c.length - 1];
-    const r = choice === "long" ? (finalClose - ENTRY) / risk : (ENTRY - finalClose) / risk;
-    return { r: capR(r), stopped: false };
+    const last = puzzle.c.length - 1;
+    return exit(last, puzzle.c[last], "close");
   }
 
   // --- Statistik ---------------------------------------------------------
@@ -149,9 +202,9 @@
   // och totalR/days fel, eftersom bortstädade dagar finns i den ena men inte
   // den andra.
   function recordDay(stats, rounds, streak) {
-    const total = rounds.reduce((sum, round) => sum + round.r, 0);
+    const total = dayR({ rounds });
     stats.days += 1;
-    stats.sumR = Math.round((stats.sumR + total) * 100) / 100;
+    stats.sumR = addR(stats.sumR, total);
     if (total >= 0) stats.positiveDays += 1;
     if (stats.bestDay === null || total > stats.bestDay) stats.bestDay = total;
     stats.maxStreak = Math.max(stats.maxStreak, streak || 0);
@@ -160,7 +213,7 @@
       const choice = stats.choices[round.choice];
       if (!choice) continue;                     // okänt val i gammal data
       choice.n += 1;
-      choice.sumR = Math.round((choice.sumR + round.r) * 100) / 100;
+      choice.sumR = addR(choice.sumR, round.r);
       if (round.r > 0) choice.wins += 1;
     }
     return stats;
@@ -179,6 +232,43 @@
       }
     }
     return stats;
+  }
+
+  // v3 kan ha bokfört exakt noll som en förlust. Rätta de dagar som fortfarande
+  // finns kvar och behåll livstidsvärden som inte går att härleda ur historiken.
+  function repairZeroDays(state) {
+    let repaired = 0, streak = 0, previous = null;
+    for (const number of Object.keys(state.days).map(Number).sort((a, b) => a - b)) {
+      const day = state.days[number];
+      if (day.rounds.length !== ROUNDS) continue;
+      const total = dayR(day);
+      if (total === 0 && day.rounds.reduce((sum, round) => sum + round.r, 0) < 0) repaired++;
+      streak = total >= 0 ? (previous === number - 1 ? streak : 0) + 1 : 0;
+      previous = number;
+      if (repaired) {
+        state.stats.maxStreak = Math.max(state.stats.maxStreak, streak);
+        if (state.lastPlayedDay === number - 1) state.streak = Math.max(state.streak, streak);
+      }
+    }
+    state.stats.positiveDays = Math.min(state.stats.days, state.stats.positiveDays + repaired);
+    if (state.stats.bestDay !== null) state.stats.bestDay = centsR(state.stats.bestDay) / 100;
+  }
+
+  // Anropas på det senast lästa tillståndet medan fliken äger skrivlåset.
+  function recordRound(state, dayIndex, index, round) {
+    const number = dayIndex + 1;
+    const day = state.days[number] || { rounds: [] };
+    if (index !== day.rounds.length || index >= ROUNDS) return false;
+    state.days[number] = day;
+    day.rounds.push(round);
+    if (day.rounds.length === ROUNDS) {
+      const total = dayR(day);
+      state.totalR = addR(state.totalR, total);
+      state.streak = total >= 0 ? (state.lastPlayedDay === dayIndex - 1 ? state.streak : 0) + 1 : 0;
+      state.lastPlayedDay = dayIndex;
+      recordDay(state.stats, day.rounds, state.streak);
+    }
+    return true;
   }
 
   // Härledda tal för statistikpanelen. Håller divisionerna på ett ställe så att
@@ -204,9 +294,9 @@
     return summary;
   }
 
-  // Streaken ska nollställas så snart en hel dag missats, inte först när
-  // nästa dag spelas klart. Annars visar headern "🔥 12" hela den missade
-  // dagen och ända fram till nästa avslutade runda.
+  // Streaken ska visas som noll så snart en hel dag missats, inte först när
+  // nästa dag spelas klart. Beräknas vid visning utan att förstöra sparningen
+  // om enhetens klocka tillfälligt råkar stå fel.
   function visibleStreak(streak, lastPlayedDay, todayIndex) {
     const current = Number.isInteger(streak) && streak > 0 ? streak : 0;
     // Äldre state (före lastPlayedDay) har ingen dag att jämföra med — behåll
@@ -263,10 +353,11 @@
 
   const api = {
     EPOCH_DAYS, ROUNDS, TOTAL_PUZZLES, DAYS_OF_CONTENT, ENTRY, MAX_R,
-    PUZZLE_VERSION,
-    stockholmDayIndex, puzzleFileIndex, puzzleUrl, validatePuzzle, sma, computeR,
-    emptyStats, recordDay, statsFromDays, statsSummary, visibleStreak,
-    sanitizeStoredState,
+    PUZZLE_VERSION, PUZZLE_SERIES,
+    stockholmDayIndex, puzzleFileIndex, puzzleLocation, puzzleUrl, validatePuzzle,
+    sma, priceBounds, computeR,
+    centsR, dayR, addR, emptyStats, recordDay, recordRound, repairZeroDays,
+    statsFromDays, statsSummary, visibleStreak, sanitizeStoredState,
   };
 
   if (typeof module === "object" && module.exports) module.exports = api;

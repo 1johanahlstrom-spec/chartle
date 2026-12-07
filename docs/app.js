@@ -5,12 +5,9 @@
 // testas av tests/test_game.js.
 const {
   ROUNDS, DAYS_OF_CONTENT, ENTRY,
-  stockholmDayIndex, puzzleFileIndex, puzzleUrl, validatePuzzle, sma, computeR,
-  emptyStats, recordDay, statsFromDays, statsSummary, visibleStreak,
-  sanitizeStoredState,
+  stockholmDayIndex, puzzleFileIndex, puzzleUrl, validatePuzzle, computeR,
+  centsR, dayR, addR, recordRound, statsSummary, visibleStreak,
 } = ChartleGame;
-
-const KEEP_DAYS = 30;                     // så många spelade dagar sparas i localStorage
 
 const $ = (id) => document.getElementById(id);
 
@@ -29,138 +26,50 @@ function fileIndexFor(round) {
 }
 
 // --- Lagring -----------------------------------------------------------------
-function loadState() {
-  try { return sanitizeStoredState(JSON.parse(localStorage.getItem("chartle") || "{}")); }
-  catch { return {}; }
-}
-function saveState() {
-  try { localStorage.setItem("chartle", JSON.stringify(state)); }
-  catch (err) { console.error("Kunde inte spara state:", err); }  // t.ex. full kvot
+let state;
+
+async function changeState(edit) {
+  const result = await ChartleStorage.update(edit);
+  state = result.state;
+  $("save-notice").classList.add("hidden");
+  return result.changed;
 }
 
-// crypto.randomUUID saknas i osäkra kontexter och äldre webbläsare. Utan
-// fallback blir player_id undefined och alla inskick svarar 400.
-function newPlayerId() {
-  if (crypto.randomUUID) return crypto.randomUUID();
-  const b = crypto.getRandomValues(new Uint8Array(16));
-  b[6] = (b[6] & 0x0f) | 0x40;            // version 4
-  b[8] = (b[8] & 0x3f) | 0x80;            // variant
-  const hex = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-` +
-         `${hex.slice(16, 20)}-${hex.slice(20)}`;
+function day() { return state.days[puzzleNo] || { rounds: [] }; }
+
+function currentStreak() {
+  return visibleStreak(state.streak, state.lastPlayedDay, stockholmDayIndex());
 }
 
-// Behåll bara de senaste dagarna — totalsumman ligger ändå i state.totalR.
-function pruneDays(days) {
-  const keys = Object.keys(days).map(Number).sort((a, b) => b - a);
-  for (const key of keys.slice(KEEP_DAYS)) delete days[key];
-  return days;
+function showSaveError() {
+  $("save-notice").textContent = "Sparningen är otillgänglig. Tillåt lokal lagring och försök igen, eller spela en övningsrunda.";
+  $("save-notice").classList.remove("hidden");
 }
-
-const state = loadState();
-if (!state.v) {           // migrera från v1 (en runda/dag): behåll bara streaken
-  state.v = 2;
-  delete state.results;
-}
-if (state.v === 2) {      // v3: aggregerad statistik + ticker sparad per runda
-  // Måste köras FÖRE pruneDays — annars migreras bara de dagar som råkar
-  // överleva städningen, och de äldre försvinner ur statistiken för alltid.
-  state.stats = statsFromDays(state.days, ROUNDS);
-  state.stats.maxStreak = Math.max(state.stats.maxStreak, state.streak || 0);
-  state.v = 3;
-}
-state.stats = state.stats || emptyStats();
-state.days = pruneDays(state.days || {});
-state.totalR = state.totalR || 0;
-if (!state.playerId) state.playerId = newPlayerId();
-// En missad dag ska synas i headern direkt, inte först när nästa dag spelats
-// klart. visibleStreak rör inte state.stats.maxStreak — historiken består.
-state.streak = visibleStreak(state.streak, state.lastPlayedDay, dayIndex);
-
-// Skriv tillbaka direkt. Utan detta lever migreringen, städningen och ett
-// nygenererat playerId bara i minnet tills spelaren råkar avsluta en runda —
-// och räknas om vid varje sidladdning fram till dess.
-saveState();
-
-function day() {
-  if (!state.days[puzzleNo]) state.days[puzzleNo] = { rounds: [] };
-  return state.days[puzzleNo];
-}
-function dayR(d) { return d.rounds.reduce((s, r) => s + r.r, 0); }
 
 // --- Chart --------------------------------------------------------------------
 let puzzle = null;
 let meta = null;
 let selectedStop = 5;
 let playback = null;      // pågående utspelning, null när ingen är igång
+let activeRound = null;   // endast spelbar efter avslutad rendering
+let inspectedRound = ROUNDS - 1;
+let loadId = 0;
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-const CHART_LAYOUT = {
-  paper_bgcolor: "#1a2029",
-  plot_bgcolor: "#1a2029",
-  font: { color: "#8b95a3", size: 11 },
-  margin: { l: 44, r: 10, t: 10, b: 20 },
-  showlegend: true,
-  legend: {
-    x: 0, y: 1, xanchor: "left", yanchor: "top", orientation: "h",
-    font: { size: 10 }, bgcolor: "rgba(0,0,0,0)",
-  },
-  dragmode: false,
-  xaxis: {
-    rangeslider: { visible: false },
-    showticklabels: false,
-    gridcolor: "#242d38",
-    fixedrange: true,
-    range: [-1, 70],
-  },
-  yaxis: { domain: [0.24, 1], gridcolor: "#242d38", fixedrange: true },
-  yaxis2: { domain: [0, 0.18], gridcolor: "#242d38", fixedrange: true, showticklabels: false },
-  shapes: [],
-};
-
-function traces(n) {
-  const idx = [...Array(n).keys()];
-  const closes = puzzle.c.slice(0, n);
-  return [
-    {
-      type: "candlestick", x: idx,
-      open: puzzle.o.slice(0, n), high: puzzle.h.slice(0, n),
-      low: puzzle.l.slice(0, n), close: closes,
-      increasing: { line: { color: "#26a69a", width: 1 }, fillcolor: "#26a69a" },
-      decreasing: { line: { color: "#ef5350", width: 1 }, fillcolor: "#ef5350" },
-      hoverinfo: "none", showlegend: false,
-    },
-    {
-      type: "bar", x: idx, y: puzzle.v.slice(0, n), yaxis: "y2",
-      marker: { color: idx.map(i => puzzle.c[i] >= puzzle.o[i] ? "#26a69a88" : "#ef535088") },
-      hoverinfo: "none", showlegend: false,
-    },
-    {
-      type: "scatter", mode: "lines", x: idx, y: sma(closes, 10),
-      line: { color: "#4a9eff", width: 1.3 }, name: "MA10",
-      hoverinfo: "none", connectgaps: false,
-    },
-    {
-      type: "scatter", mode: "lines", x: idx, y: sma(closes, 20),
-      line: { color: "#f5b544", width: 1.3 }, name: "MA20",
-      hoverinfo: "none", connectgaps: false,
-    },
-  ];
+function setPlayingUi(playing) {
+  $("chart").classList.toggle("playing", playing);
+  $("playback-hint").classList.toggle("hidden", !playing);
 }
 
-function drawChart(n, extraShapes = []) {
-  const layout = structuredClone(CHART_LAYOUT);
-  layout.shapes = extraShapes;
-  Plotly.react("chart", traces(n), layout, { displayModeBar: false, responsive: true });
-}
-
-function stopShapes(choice, stopLevel) {
-  if (choice === "pass") return [];
-  const line = (y, color, dash) => ({
-    type: "line", x0: 59, x1: 70, y0: y, y1: y,
-    line: { color, width: 1, dash },
+function drawChart(n, choice = null, stopPct = selectedStop, outcome = null) {
+  ChartleChart.render($("chart"), {
+    puzzle,
+    n,
+    choice,
+    stopPct,
+    outcome,
+    previewStop: outcome === null && choice === null ? selectedStop : null,
   });
-  return [line(ENTRY, "#8b95a3", "dot"), line(stopLevel, "#ef5350", "dash")];
 }
 
 // --- UI-hjälpare ------------------------------------------------------------------
@@ -175,25 +84,48 @@ const CATEGORY_LABEL = {
 };
 
 function fmtR(r) {
-  const v = Math.round(r * 10) / 10;
-  return (v > 0 ? "+" : "") + v.toFixed(1) + "R";
+  const cents = centsR(r);
+  return (cents > 0 ? "+" : "") + (cents / 100).toFixed(cents % 10 ? 2 : 1) + "R";
 }
-function rColor(r) { return r > 0 ? "#26a69a" : r < 0 ? "#ef5350" : "#8b95a3"; }
+
+function setRColorClass(el, r) {
+  el.classList.remove("r-pos", "r-neg", "r-flat");
+  el.classList.add(r > 0 ? "r-pos" : r < 0 ? "r-neg" : "r-flat");
+}
+
 function resultEmoji(round) {
   if (round.choice === "pass") return "⬜";
   return round.r > 0 ? "🟩" : round.r < 0 ? "🟥" : "⬜";
 }
 
 function updateHeader() {
-  $("streak").textContent = `🔥 ${state.streak || 0}`;
+  $("streak").textContent = `🔥 ${currentStreak()}`;
   $("total-r").textContent = `Σ ${fmtR(state.totalR)}`;
   const d = practice ? { rounds: [] } : day();
   $("round-no").textContent = Math.min(d.rounds.length + 1, ROUNDS);
   $("day-r").textContent = fmtR(dayR(d));
+  $("tagline").classList.toggle("hidden", practice);
+  $("btn-try").classList.toggle("hidden", practice || d.rounds.length > 0);
+}
+
+function setDecisions(enabled) {
+  document.querySelectorAll(".decision, .stop-btn").forEach(btn => { btn.disabled = !enabled; });
+}
+
+function checkDay(scrollOnChange = false) {
+  if (practice) return true;
+  const today = stockholmDayIndex();
+  if (today === dayIndex) return true;
+  $("today-link").textContent = `Spela dagens Chartle #${today + 1}`;
+  $("new-day").classList.remove("hidden");
+  activeRound = null;
+  setDecisions(false);
+  if (scrollOnChange) $("new-day").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  return false;
 }
 
 // Varna när kalendern lämnat det byggda innehållet. Efter 365 dagar går
-// (dayIndex * 5) % 1825 tillbaka till 0 och hela året spelas om i samma ordning.
+// pusselindex tillbaka till 0 och hela året spelas om i samma ordning.
 function showCalendarNotice() {
   if (practice) return;
   let msg = "";
@@ -212,11 +144,24 @@ function showCalendarNotice() {
 }
 
 // --- Spelflöde -------------------------------------------------------------------
-function showRoundResult(round) {
+function showRoundResult(round, outcome) {
   $("result-score").textContent = `${CHOICE_LABEL[round.choice]} → ${fmtR(round.r)}`;
-  $("result-score").style.color = rColor(round.r);
+  setRColorClass($("result-score"), round.r);
 
-  const dir = meta.fwdRetPct > 0 ? "steg" : "föll";
+  const number = (value) => value.toLocaleString("sv-SE", { maximumFractionDigits: 2 });
+  let explanation = "Du avstod och fick 0 R.";
+  if (round.choice !== "pass") {
+    const exitDay = outcome.exitIndex - puzzle.visible + 1;
+    const price = number(outcome.exitPrice);
+    const stop = ENTRY + (round.choice === "long" ? -round.stopPct : round.stopPct);
+    const action = outcome.reason === "gap" ? `Dag ${exitDay} öppnade kursen förbi stoppet vid ${number(stop)}. Du gick ur på öppningskursen ${price}.`
+      : outcome.reason === "stop" ? `Dag ${exitDay} träffades stoppet vid ${price}.` : `Du gick ur vid stängning dag ${exitDay} på ${price}.`;
+    explanation = `Du gick ${round.choice === "long" ? "Long" : "Short"} vid 100 med ${round.stopPct} punkters risk. ` +
+      action + " " +
+      (outcome.rawR === outcome.r ? `Det gav ${fmtR(round.r)}.`
+        : `Utfallet var ${fmtR(outcome.rawR)}. Rundans poängtak gav ${fmtR(round.r)}.`);
+  }
+  $("result-exit").textContent = explanation;
   // entryPrice är split- och utdelningsjusterat. För gamla blue chips blir det
   // ören (XOM 1962 ≈ $0.09) och säger ingenting om vad aktien faktiskt kostade
   // — då utelämnar vi priset hellre än att skriva ut något missvisande.
@@ -229,33 +174,55 @@ function showRoundResult(round) {
   fact.append("Det var ", strong(meta.ticker),
     ` (${CATEGORY_LABEL[meta.category] || meta.category}), beslutsdagen var `,
     strong(meta.decision), `${price}.`, document.createElement("br"),
-    `De följande 10 dagarna ${dir} aktien `, strong(`${Math.abs(meta.fwdRetPct)}%`), ".",
-    round.stopped ? " Du blev stoppad på vägen." : "");
+    meta.fwdRetPct === 0 ? "Efter tio dagar var kursen oförändrad." :
+      `De följande tio dagarna ${meta.fwdRetPct > 0 ? "steg" : "föll"} aktien ${number(Math.abs(meta.fwdRetPct))} %.`);
 
   const done = practice || day().rounds.length >= ROUNDS;
-  $("btn-next").textContent = practice ? "Spela igen →"
+  $("btn-next").textContent = practice ? "Nytt övningsdiagram →"
     : done ? "Dagens resultat →" : "Nästa chart →";
   $("controls").classList.add("hidden");
+  $("btn-replay").classList.toggle("hidden", !practice);
   $("round-result").classList.remove("hidden");
 }
 
-// Rundhistorik: vad de fem emojierna faktiskt stod för. Rundor sparade under
-// schema v2 saknar ticker/år — då visas raden ändå, bara utan namnet.
+function updateActiveHistoryRow() {
+  document.querySelectorAll("#round-history tr.history-row").forEach((tr, i) => {
+    const active = i === inspectedRound;
+    tr.classList.toggle("active-round", active);
+    tr.setAttribute("aria-current", active ? "true" : "false");
+  });
+}
+
+function inspectSummaryRound(index) {
+  const d = day();
+  if (!d.rounds[index]) return;
+  inspectedRound = index;
+  updateActiveHistoryRow();
+  loadRound(index, d.rounds[index]);
+}
+
+// Rundhistorik: vad de fem emojierna faktiskt stod för. Klick på en rad
+// laddar motsvarande diagram med entry, stop och utgång för eftergranskning.
 function renderRoundHistory(rounds) {
   const list = $("round-history");
-  list.innerHTML = "";
+  list.replaceChildren();
   const table = document.createElement("table");
   rounds.forEach((round, i) => {
     const tr = document.createElement("tr");
+    tr.className = "history-row";
+    tr.tabIndex = 0;
+    tr.setAttribute("role", "button");
+    tr.dataset.round = String(i);
+    const name = round.ticker ? `${round.ticker} ${round.year || ""}`.trim() : "—";
+    tr.setAttribute("aria-label", `Visa diagram för runda ${i + 1}: ${name}`);
     const td = (txt, cls) => {
       const el = document.createElement("td");
       el.textContent = txt;
       if (cls) el.className = cls;
       return el;
     };
-    const name = round.ticker ? `${round.ticker} ${round.year || ""}`.trim() : "—";
     const rCell = td(fmtR(round.r), "history-r");
-    rCell.style.color = rColor(round.r);
+    setRColorClass(rCell, round.r);
     tr.append(
       td(`${i + 1}.`, "history-no"),
       td(resultEmoji(round), "history-emoji"),
@@ -265,69 +232,124 @@ function renderRoundHistory(rounds) {
         : `${CHOICE_LABEL[round.choice]} · ${round.stopPct}%`, "history-choice"),
       rCell,
     );
+    tr.addEventListener("click", () => inspectSummaryRound(i));
+    tr.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        inspectSummaryRound(i);
+      }
+    });
     table.appendChild(tr);
   });
   list.appendChild(table);
+  updateActiveHistoryRow();
 }
 
 function showDaySummary() {
   const d = day();
   const total = dayR(d);
+  inspectedRound = Math.min(inspectedRound, d.rounds.length - 1);
+  if (inspectedRound < 0) inspectedRound = d.rounds.length - 1;
   $("summary-emoji").textContent = d.rounds.map(resultEmoji).join(" ");
   $("summary-r").textContent = fmtR(total);
-  $("summary-r").style.color = rColor(total);
+  setRColorClass($("summary-r"), total);
   renderRoundHistory(d.rounds);
 
   $("controls").classList.add("hidden");
   $("round-result").classList.add("hidden");
   $("day-summary").classList.remove("hidden");
+  renderBenchmark();
   initLeaderboard();
 }
 
-function revealAndScore(choice) {
-  document.querySelectorAll(".decision, .stop-btn").forEach(b => b.disabled = true);
+async function fetchRound(round) {
+  const resp = await fetch(puzzleUrl(fileIndexFor(round)));
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return validatePuzzle(await resp.json());
+}
+
+async function renderBenchmark() {
+  const d = day();
+  const el = $("benchmark");
+  let scores = d.rounds.map(round => round.long5R);
+  if (scores.some(r => !Number.isFinite(r))) {
+    // Äldre rundor saknar jämförelsen. Själva dagsresultatet finns redan lokalt.
+    el.textContent = "Hämtar jämförelsen med Long…";
+    try {
+      scores = await Promise.all(scores.map(async (r, i) => Number.isFinite(r) ? r :
+        centsR(computeR(await fetchRound(i), "long", 5).r) / 100));
+    } catch {
+      el.textContent = "Jämförelsen med Long visas när dagens diagram kan hämtas.";
+      return;
+    }
+    try {
+      await changeState(latest => {
+        const rounds = latest.days[puzzleNo]?.rounds;
+        if (rounds?.length !== ROUNDS) return false;
+        rounds.forEach((round, i) => { round.long5R = scores[i]; });
+        return true;
+      });
+    } catch { /* Jämförelsen går fortfarande att visa från minnet. */ }
+  }
+  const baseline = scores.reduce(addR, 0);
+  const difference = addR(dayR(d), -baseline);
+  const comparison = difference === 0 ? "Du fick samma poäng." :
+    `Dina val gav ${fmtR(Math.abs(difference)).replace("+", "")} ${difference > 0 ? "mer" : "mindre"}.`;
+  el.textContent = `Long med 5 % stopp i alla fem rundor hade gett ${fmtR(baseline)}. ${comparison}`;
+}
+
+async function revealAndScore(choice) {
+  if (activeRound === null || !checkDay(true)) return;
+  const index = activeRound;
+  const request = loadId;
+  activeRound = null;
+  setDecisions(false);
 
   const res = computeR(puzzle, choice, selectedStop);
   // ticker och år sparas här och inte bara i puzzle: dagssummeringen ska kunna
   // visa alla fem rundorna efter en omladdning, då bara sista pusslet laddas om.
   const round = {
     choice, stopPct: selectedStop,
-    r: Math.round(res.r * 100) / 100, stopped: res.stopped,
+    r: centsR(res.r) / 100, stopped: res.stopped,
     ticker: meta.ticker, year: Number(meta.decision.slice(0, 4)),
+    long5R: centsR(computeR(puzzle, "long", 5).r) / 100,
   };
 
   if (!practice) {
-    const d = day();
-    d.rounds.push(round);
-    if (d.rounds.length === ROUNDS) {          // dagen klar → poäng & streak
-      const total = dayR(d);
-      state.totalR = Math.round((state.totalR + total) * 100) / 100;
-      const prev = state.lastPlayedDay;
-      state.streak = total >= 0 ? (prev === dayIndex - 1 ? (state.streak || 0) : 0) + 1 : 0;
-      state.lastPlayedDay = dayIndex;
-      recordDay(state.stats, d.rounds, state.streak);   // efter streaken — maxStreak läser den
+    try {
+      const saved = await changeState(latest =>
+        stockholmDayIndex() === dayIndex && recordRound(latest, dayIndex, index, round));
+      if (request !== loadId || !checkDay()) return;
+      if (!saved) { renderSavedDay(); return; }
+    } catch {
+      showSaveError();
+      if (request === loadId && checkDay()) {
+        activeRound = index;
+        setDecisions(true);
+      }
+      return;
     }
-    saveState();
   }
   updateHeader();
 
   // Animera fram de 10 utfallsdagarna, en candle i taget
-  const stopLevel = choice === "long" ? ENTRY - selectedStop : ENTRY + selectedStop;
-  const shapes = stopShapes(choice, stopLevel);
+  const draw = n => drawChart(n, choice, round.stopPct, res);
   let n = puzzle.visible;
   const finish = () => {
     if (!playback) return;                 // redan avslutad
     clearInterval(playback.timer);
     playback = null;
-    drawChart(puzzle.o.length, shapes);
+    setPlayingUi(false);
+    draw(puzzle.o.length);
     $("chart").setAttribute("aria-label", "Kursdiagram med 70 candlesticks inklusive tio utfallsdagar, MA10, MA20 och volym");
-    showRoundResult(round);
+    showRoundResult(round, res);
   };
+  setPlayingUi(true);
   playback = {
     timer: setInterval(() => {
       n++;
       if (n >= puzzle.o.length) { finish(); return; }
-      drawChart(n, shapes);
+      draw(n);
     }, 200),
     finish,
   };
@@ -340,49 +362,80 @@ function skipPlayback() {
   if (playback) playback.finish();
 }
 
-function showLoadError() {
-  $("chart").innerHTML =
-    "<p class='load-error'>Kunde inte ladda charten.<br>" +
-    "Kontrollera nätverket och ladda om sidan.</p>";
+function showLoadError(round, finishedRound) {
+  ChartleChart.destroy($("chart"));
+  const box = document.createElement("div");
+  box.className = "load-error";
+  const msg = document.createElement("p");
+  msg.textContent = "Kunde inte ladda charten. Kontrollera nätverket och försök igen.";
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "retry-btn";
+  retry.textContent = "Försök igen";
+  retry.addEventListener("click", () => loadRound(round, finishedRound));
+  box.append(msg, retry);
+  $("chart").replaceChildren(box);
   $("controls").classList.add("hidden");
 }
 
-// Returnerar true om rundan laddades. Ett trasigt eller saknat pussel får
-// aldrig bli ett obehandlat promise-fel — då står spelaren med en vit ruta.
-async function loadRound(round, showControls = true) {
+async function loadRound(round, finishedRound = null) {
+  const request = ++loadId;
+  if (playback) { clearInterval(playback.timer); playback = null; }
+  setPlayingUi(false);
+  activeRound = null;
+  setDecisions(false);
+  $("controls").classList.add("hidden");
+  $("round-result").classList.add("hidden");
+  if (!finishedRound) $("day-summary").classList.add("hidden");
+  $("chart").setAttribute("aria-busy", "true");
+  $("chart-loading").classList.remove("hidden");
   try {
-    const resp = await fetch(puzzleUrl(fileIndexFor(round)));
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const loaded = validatePuzzle(await resp.json());
+    const loaded = await fetchRound(round);
+    if (request !== loadId) return;
     const parsed = JSON.parse(atob(loaded.meta));
     if (!parsed || typeof parsed !== "object" || typeof parsed.ticker !== "string" ||
         typeof parsed.decision !== "string" || !Number.isFinite(parsed.fwdRetPct))
       throw new Error("Pusslet har ogiltig metadata");
     puzzle = loaded;
     meta = parsed;
+    const n = finishedRound ? puzzle.o.length : puzzle.visible;
+    if (finishedRound && Number.isFinite(finishedRound.stopPct) && finishedRound.stopPct > 0) {
+      const { choice, stopPct } = finishedRound;
+      drawChart(n, choice, stopPct, computeR(puzzle, choice, stopPct));
+    } else if (finishedRound) {
+      drawChart(n, finishedRound.choice, 5, { r: finishedRound.r, stopped: false });
+    } else {
+      drawChart(n);
+    }
+    if (request !== loadId) return;
+    $("chart").setAttribute("aria-label", `Kursdiagram med ${n} candlesticks, MA10, MA20 och volym`);
+    if (!finishedRound && checkDay()) {
+      activeRound = round;
+      setDecisions(true);
+      $("controls").classList.remove("hidden");
+    }
+    updateHeader();
   } catch (err) {
+    if (request !== loadId) return;
     console.error("Kunde inte ladda runda", round, err);
-    showLoadError();
-    return false;
+    showLoadError(round, finishedRound);
+  } finally {
+    if (request === loadId) {
+      $("chart").setAttribute("aria-busy", "false");
+      $("chart-loading").classList.add("hidden");
+    }
   }
-
-  drawChart(puzzle.visible);
-  $("chart").setAttribute("aria-label", "Kursdiagram med 60 candlesticks, MA10, MA20 och volym");
-  document.querySelectorAll(".decision, .stop-btn").forEach(b => b.disabled = false);
-  $("round-result").classList.add("hidden");
-  $("day-summary").classList.add("hidden");
-  // Vid omladdning av en färdigspelad dag laddas sista pusslet bara för att
-  // ritas bakom summeringen — då ska knapparna aldrig visas.
-  if (showControls) $("controls").classList.remove("hidden");
-  updateHeader();
-  return true;
 }
 
 $("btn-next").addEventListener("click", () => {
-  if (practice) { location.reload(); return; }
+  if (practice) { randomPractice(); return; }
   const d = day();
-  if (d.rounds.length >= ROUNDS) showDaySummary();
-  else loadRound(d.rounds.length);
+  if (d.rounds.length >= ROUNDS) {
+    inspectedRound = ROUNDS - 1;
+    showDaySummary();
+  } else if (checkDay(true)) {
+    loadRound(d.rounds.length);
+  }
 });
 
 document.querySelectorAll(".stop-btn").forEach(btn => {
@@ -391,6 +444,7 @@ document.querySelectorAll(".stop-btn").forEach(btn => {
     btn.classList.add("selected");
     document.querySelectorAll(".stop-btn").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
     selectedStop = parseInt(btn.dataset.stop, 10);
+    if (activeRound !== null && puzzle) drawChart(puzzle.visible);
   });
 });
 
@@ -456,11 +510,11 @@ function renderStats() {
     ["Positiva dagar", `${s.positivePct}%`],
     ["Snitt per dag", fmtR(s.avgR)],
     ["Bästa dag", fmtR(s.bestDay)],
-    ["Nuvarande streak", `🔥 ${state.streak || 0}`],
+    ["Nuvarande streak", `🔥 ${currentStreak()}`],
     ["Längsta streak", `🔥 ${s.maxStreak}`],
   ];
   const tileBox = $("stats-tiles");
-  tileBox.innerHTML = "";
+  tileBox.replaceChildren();
   for (const [label, value] of tiles) {
     const tile = document.createElement("div");
     tile.className = "stat-tile";
@@ -475,7 +529,7 @@ function renderStats() {
   }
 
   const table = $("stats-choices");
-  table.innerHTML = "";
+  table.replaceChildren();
   const header = document.createElement("tr");
   for (const text of ["", "Antal", "Träff", "Snitt"]) {
     const th = document.createElement("th");
@@ -541,29 +595,42 @@ document.addEventListener("keydown", (event) => {
 // --- Delning ------------------------------------------------------------------------
 function shareText() {
   const d = day();
+  const streak = currentStreak();
   let txt = `Chartle #${puzzleNo} ${d.rounds.map(resultEmoji).join("")} ${fmtR(dayR(d))}`;
-  if (state.streak > 1) txt += ` 🔥${state.streak}`;
+  if (streak > 1) txt += ` 🔥${streak}`;
   // Adressen sätts i config.js. Fallback = sidan spelaren faktiskt spelar på.
   const url = (window.CHARTLE_CONFIG || {}).SHARE_URL || (location.origin + location.pathname);
   return txt + "\n" + url;
 }
 
-// Övningsläget fanns bara som ?p=N i README. Ett slumpat pussel ger spelet
-// innehåll efter dagens fem rundor, utan att röra streak eller poäng.
-$("btn-practice").addEventListener("click", () => {
-  const idx = Math.floor(Math.random() * ChartleGame.TOTAL_PUZZLES);
+function randomPractice() {
+  const today = stockholmDayIndex() * ROUNDS;
+  const skip = new Set(Array.from({ length: ROUNDS }, (_, r) => puzzleFileIndex(today + r)));
+  if (practice) skip.add(fileIndexFor(0));
+  const available = Array.from({ length: ChartleGame.TOTAL_PUZZLES }, (_, i) => i).filter(i => !skip.has(i));
+  const idx = available[Math.floor(Math.random() * available.length)];
   location.href = `?p=${idx}`;
-});
+}
+$("btn-try").addEventListener("click", randomPractice);
+$("btn-practice").addEventListener("click", randomPractice);
+$("btn-replay").addEventListener("click", () => loadRound(0));
 
 $("btn-share").addEventListener("click", async () => {
   const txt = shareText();
   try {
-    if (navigator.share) await navigator.share({ text: txt });
-    else {
+    if (navigator.share) {
+      await navigator.share({ text: txt });
+    } else if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(txt);
       setFeedback("share-feedback", "Kopierat till urklipp!", "success");
+    } else {
+      setFeedback("share-feedback", "Urklipp stöds inte här — kopiera resultatet manuellt.", "error");
     }
-  } catch { /* användaren avbröt */ }
+  } catch (err) {
+    if (err?.name === "AbortError") return;
+    console.error("Delning misslyckades:", err);
+    setFeedback("share-feedback", "Kunde inte kopiera till urklipp.", "error");
+  }
 });
 
 // --- Leaderboard (eget API + SQLite) ---------------------------------------------------
@@ -595,8 +662,12 @@ function setFeedback(id, text, kind = "") {
   el.classList.toggle("success", kind === "success");
 }
 
+let submitLockedPermanently = false;
+
 async function submitScore() {
   const name = $("lb-name").value.trim();
+  const playerId = state.playerId;
+  if (day().rounds.length !== ROUNDS || day().submitted === true) return;
   if (!name) { setFeedback("lb-feedback", "Skriv ett namn först.", "error"); return; }
   if (puzzleNo < 1) {
     setFeedback("lb-feedback", "Chartle har inte startat än.", "error");
@@ -605,36 +676,47 @@ async function submitScore() {
 
   $("btn-submit-score").disabled = true;
   setFeedback("lb-feedback", "Skickar…");
-  // Ett 400 betyder att servern avvisade själva innehållet — samma data ger
-  // samma svar hur många gånger man än trycker. Att då skriva "försök igen"
-  // och släppa knappen fri sätter spelaren i en loop utan utväg.
   let permanent = false;
   try {
     const resp = await lbRequest("scores", {
       method: "POST",
       body: JSON.stringify({
         day: puzzleNo,
-        player_id: state.playerId,
+        player_id: playerId,
         name,
-        day_r: Math.round(dayR(day()) * 100) / 100,
+        day_r: dayR(day()),
       }),
     });
     if (resp.ok || resp.status === 409) {   // 409 = redan inskickad idag
-      day().submitted = true;
-      state.playerName = name;              // sparas först när det gick vägen
-      saveState();
+      try {
+        await changeState(latest => {
+          const submittedDay = latest.days[puzzleNo];
+          if (latest.playerId !== playerId || submittedDay?.rounds.length !== ROUNDS) return false;
+          submittedDay.submitted = true;
+          latest.playerName = name;
+          return true;
+        });
+      } catch { showSaveError(); }
       setFeedback("lb-feedback", "Inskickat! 🏆", "success");
       $("lb-submit-row").classList.add("hidden");
       renderLeaderboard();
       return;
     }
+    let serverMsg = "";
+    try {
+      const errBody = await resp.json();
+      if (typeof errBody?.error === "string") serverMsg = errBody.error;
+    } catch { /* icke-JSON-svar */ }
+
     if (resp.status === 429) {
-      setFeedback("lb-feedback", "För många inskick — vänta en stund.", "error");
+      setFeedback("lb-feedback", serverMsg || "För många inskick — vänta en stund.", "error");
     } else if (resp.status === 400) {
-      permanent = true;
+      const nameError = /namn/i.test(serverMsg);
+      permanent = !nameError;
+      submitLockedPermanently = permanent;
       setFeedback(
         "lb-feedback",
-        "Servern kunde inte ta emot resultatet. Dagens poäng finns kvar lokalt.",
+        serverMsg || "Servern kunde inte ta emot resultatet. Dagens poäng finns kvar lokalt.",
         "error",
       );
     } else {
@@ -644,7 +726,7 @@ async function submitScore() {
     console.error("Inskick misslyckades:", err);
     setFeedback("lb-feedback", "Ingen kontakt med servern — försök igen.", "error");
   } finally {
-    // Knappen måste tillbaka vid nätverksfel, annars sitter spelaren fast.
+    // Knappen måste tillbaka vid nätverksfel eller korrigerbart namnfel.
     if (!day().submitted && !permanent) $("btn-submit-score").disabled = false;
   }
 }
@@ -652,9 +734,9 @@ async function submitScore() {
 // "30 dagar" och "Snitt" räknar på samma rullande fönster, bara sorterat
 // olika — totalen belönar den som spelat mycket, snittet den som spelat jämnt.
 const LB_QUERY = {
-  today: () => `leaderboard/today?day=${puzzleNo}&limit=25`,
-  total: () => "leaderboard/total?limit=25",
-  average: () => "leaderboard/average?limit=25",
+  today: () => `leaderboard/today?day=${puzzleNo}&limit=25&with_rank=1`,
+  total: () => "leaderboard/total?limit=25&with_rank=1",
+  average: () => "leaderboard/average?limit=25&with_rank=1",
 };
 const LB_EMPTY = {
   today: "Inga resultat ännu — bli först!",
@@ -665,14 +747,26 @@ const LB_EMPTY = {
 let leaderboardRequest = 0;
 async function renderLeaderboard() {
   const list = $("lb-list");
+  const myRank = $("lb-my-rank");
   const requestNo = ++leaderboardRequest;
   list.innerHTML = "<p class='lb-loading'>Laddar…</p>";
+  myRank.classList.add("hidden");
+  myRank.textContent = "";
   const query = LB_QUERY[lbTab]();
   let rows;
+  let totalPlayers = 0;
+  let me = null;
   try {
     const resp = await lbRequest(query);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    rows = await resp.json();
+    const payload = await resp.json();
+    if (Array.isArray(payload)) {
+      rows = payload;
+    } else {
+      rows = Array.isArray(payload?.rows) ? payload.rows : [];
+      totalPlayers = Number.isInteger(payload?.total_players) ? payload.total_players : rows.length;
+      me = payload?.me || null;
+    }
   } catch (err) {
     // Ett långsamt svar från en flik användaren redan lämnat får inte skriva
     // över den nya flikens lista — därför jämförs sekvensnumret före varje
@@ -684,7 +778,7 @@ async function renderLeaderboard() {
   }
   if (requestNo !== leaderboardRequest) return;
   if (!rows.length) {
-    list.innerHTML = "";
+    list.replaceChildren();
     const empty = document.createElement("p");
     empty.className = "lb-loading";
     empty.textContent = LB_EMPTY[lbTab];
@@ -692,19 +786,27 @@ async function renderLeaderboard() {
     return;
   }
 
-  list.innerHTML = "";
+  list.replaceChildren();
   const table = document.createElement("table");
+  const scoreFor = (row) => lbTab === "today" ? row.day_r : lbTab === "average" ? row.avg_r : row.total_r;
   rows.forEach((row, i) => {
     const tr = document.createElement("tr");
     if (row.me === true) tr.className = "me";
-    const score = lbTab === "today" ? row.day_r : lbTab === "average" ? row.avg_r : row.total_r;
     const extra = lbTab === "today" ? "" : ` · ${row.days} ${row.days === 1 ? "dag" : "dagar"}`;
     const medal = ["🥇", "🥈", "🥉"][i] || `${i + 1}.`;
     const td = (txt) => { const el = document.createElement("td"); el.textContent = txt; return el; };
-    tr.append(td(medal), td(row.name + extra), td(fmtR(Number(score))));
+    tr.append(td(medal), td(row.name + extra), td(fmtR(Number(scoreFor(row)))));
     table.appendChild(tr);
   });
   list.appendChild(table);
+
+  // Visa egen placering under tabellen om spelaren ligger utanför topp 25.
+  if (me && Number.isInteger(me.rank) && me.rank > rows.length) {
+    const extra = lbTab === "today" ? "" : ` · ${me.days} ${me.days === 1 ? "dag" : "dagar"}`;
+    const ofTotal = totalPlayers > 0 ? ` av ${totalPlayers}` : "";
+    myRank.textContent = `Din plats: #${me.rank}${ofTotal} (${me.name}${extra}) · ${fmtR(Number(scoreFor(me)))}`;
+    myRank.classList.remove("hidden");
+  }
 }
 
 function initLeaderboard() {
@@ -713,11 +815,17 @@ function initLeaderboard() {
     return;
   }
   if (state.playerName) $("lb-name").value = state.playerName;
-  if (day().submitted) $("lb-submit-row").classList.add("hidden");
+  $("lb-submit-row").classList.toggle("hidden", day().submitted === true);
   renderLeaderboard();
 }
 
-$("btn-submit-score").addEventListener("click", submitScore);
+$("lb-submit-row").addEventListener("submit", (event) => {
+  event.preventDefault();
+  submitScore();
+});
+$("lb-name").addEventListener("input", () => {
+  if (!day().submitted && !submitLockedPermanently) $("btn-submit-score").disabled = false;
+});
 document.querySelectorAll(".lb-tab").forEach(btn => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".lb-tab").forEach(b => b.classList.remove("selected"));
@@ -729,10 +837,9 @@ document.querySelectorAll(".lb-tab").forEach(btn => {
   });
 });
 
-// --- Start ------------------------------------------------------------------------------
-function init() {
+// --- Start och synkronisering mellan flikar ----------------------------------------------
+function renderSavedDay() {
   updateHeader();
-  showCalendarNotice();
   if (practice) {
     $("practice-banner").classList.remove("hidden");
     loadRound(0);
@@ -740,25 +847,45 @@ function init() {
   }
   const d = day();
   if (d.rounds.length >= ROUNDS) {
-    // #controls är synlig i HTML från början, så vid omladdning av en färdig
-    // dag ritas beslutsknapparna upp direkt och ligger kvar tills fetchen är
-    // klar. Dölj dem innan laddningen i stället.
-    $("controls").classList.add("hidden");
-    loadRound(ROUNDS - 1, false).then((ok) => {   // sista charten fullt utspelad bakom summeringen
-      // Summeringen byggs helt av localStorage och får aldrig hänga på att
-      // sista pusslet går att hämta. Offline (eller efter en trasig deploy)
-      // ska spelaren fortfarande se dagens resultat, streak och delningsknapp;
-      // loadRound har redan visat ett begripligt fel i chartytan.
-      if (ok) {
-        const last = d.rounds[ROUNDS - 1];
-        const stopLevel = last.choice === "long" ? ENTRY - last.stopPct : ENTRY + last.stopPct;
-        drawChart(puzzle.o.length, stopShapes(last.choice, stopLevel));
-      }
-      showDaySummary();
-    });
+    inspectedRound = ROUNDS - 1;
+    loadRound(inspectedRound, d.rounds[inspectedRound]);
+    showDaySummary();
   } else {
     loadRound(d.rounds.length);
   }
+}
+
+function syncSavedDay() {
+  if (!state) return;
+  checkDay();
+  const previous = day();
+  try { state = ChartleStorage.read(); } catch { showSaveError(); return; }
+  if (!practice && previous.rounds.length !== day().rounds.length) renderSavedDay();
+  else {
+    updateHeader();
+    if (lbEnabled && day().submitted) $("lb-submit-row").classList.add("hidden");
+  }
+  if (!$("stats-backdrop").classList.contains("hidden")) renderStats();
+}
+
+window.addEventListener("storage", event => {
+  if (event.key === ChartleStorage.key || event.key === null) syncSavedDay();
+});
+window.addEventListener("focus", syncSavedDay);
+window.addEventListener("pageshow", syncSavedDay);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) syncSavedDay(); });
+window.addEventListener("online", () => {
+  if (!$("day-summary").classList.contains("hidden")) renderBenchmark();
+});
+
+async function init() {
+  try { await changeState(); }
+  catch { state = ChartleStorage.empty(); showSaveError(); }
+  $("btn-stats").disabled = false;
+  showCalendarNotice();
+  checkDay();
+  renderSavedDay();
+  if (!practice) setInterval(checkDay, 30_000);
 }
 
 init();

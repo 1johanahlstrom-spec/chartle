@@ -25,11 +25,17 @@ jobs:
       - name: Syntax och Compose-konfiguration
         run: |
           python -m compileall -q server pipeline tests
+          node --check docs/config.js
           node --check docs/game.js
+          node --check docs/chart.js
+          node --check docs/storage.js
           node --check docs/app.js
           node --check docs/pwa.js
           node --check docs/service-worker.js
+          node --check tests/test_game.js
           node --check tests/test_e2e.js
+          node --check tests/test_sessions.js
+          bash -n scripts/backup-chartle.sh scripts/restore-chartle.sh tests/run.sh
           docker compose config --quiet
 
   e2e:

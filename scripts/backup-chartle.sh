@@ -14,6 +14,7 @@
 # ögonblicksbild medan API:t kör.
 #
 # Körs manuellt:   ./scripts/backup-chartle.sh
+# Offsite (valfritt): OFFSITE_TARGET="user@backup-host:/backups/chartle/" ./scripts/backup-chartle.sh
 # Körs varje natt: crontab -e  ->
 #   0 2 * * * /home/betong/chartle/scripts/backup-chartle.sh >> /home/betong/backup-chartle.log 2>&1
 # =========================================================
@@ -25,6 +26,7 @@ cd "$REPOROT"             # cron startar inte nödvändigtvis i projektkatalogen
 
 MAL="${MAL:-$HOME/chartle-backup}"
 BEHALL="${BEHALL:-14}"     # antal backuper att spara
+OFFSITE_TARGET="${OFFSITE_TARGET:-}"
 
 mkdir -p "$MAL"
 FIL="$MAL/chartle-$(date +%F-%H%M%S).db"
@@ -44,42 +46,55 @@ fi
 
 # 1. Skriv en konsistent ögonblicksbild inne i containern.
 #    --user chartle, inte root: /data ägs av användaren chartle och
-#    containern kör med read_only: true + no-new-privileges. Att skriva
-#    backupen som ägaren är rätt oavsett — minsta möjliga behörighet.
-#    (sqlite3-binären finns inte i python:3.13-alpine, men Python gör det.)
-docker compose exec -T --user chartle api python -c "
-import sqlite3, os
-if os.path.exists('/data/backup.db'):
-    os.remove('/data/backup.db')          # rester från ett avbrutet försök
-sqlite3.connect('/data/chartle.db').execute(\"VACUUM INTO '/data/backup.db'\")"
+#    containern kör med read_only: true + no-new-privileges.
+docker compose exec -T --user chartle api python - <<'PY'
+import os
+import sqlite3
+from contextlib import closing
 
-# 2. Hämta ut den och städa upp inne i containern.
+if os.path.exists("/data/backup.db"):
+    os.remove("/data/backup.db")          # rester från ett avbrutet försök
+with closing(sqlite3.connect("/data/chartle.db", timeout=10)) as db:
+    db.execute("PRAGMA busy_timeout = 10000")
+    db.execute("VACUUM INTO '/data/backup.db'")
+PY
+
+# 2. Hämta ut den, begränsa läsrättigheter (innehåller player_id-UUID:n) och städa.
 docker compose cp api:/data/backup.db "$FIL"
+chmod 600 -- "$FIL"
 docker compose exec -T --user chartle api rm -f /data/backup.db
 
 # 3. Verifiera att backupen går att läsa. En backup man aldrig provat
 #    är en gissning, inte en backup.
-ANTAL=$(python3 -c "
+ANTAL=$(python3 - "$FIL" <<'PY'
 import sqlite3
+import sys
 from contextlib import closing
-with closing(sqlite3.connect('file:$FIL?mode=ro', uri=True)) as db:
-    result = db.execute('PRAGMA integrity_check').fetchone()[0]
-    if result != 'ok':
-        raise SystemExit(f'integrity_check misslyckades: {result}')
-    print(db.execute('SELECT count(*) FROM scores').fetchone()[0])")
+from pathlib import Path
+
+uri = Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+with closing(sqlite3.connect(uri, uri=True)) as db:
+    result = db.execute("PRAGMA integrity_check").fetchone()[0]
+    if result != "ok":
+        raise SystemExit(f"integrity_check misslyckades: {result}")
+    print(db.execute("SELECT count(*) FROM scores").fetchone()[0])
+PY
+)
 KOPIERAD=1
 
-# 4. Rotera: behåll de senaste, radera äldre.
+# 4. Valfri offsite-kopia (skyddar mot diskhaveri på servern).
+if [[ -n "$OFFSITE_TARGET" ]]; then
+  rsync -az -- "$FIL" "$OFFSITE_TARGET"
+fi
+
+# 5. Rotera: behåll de senaste, radera äldre.
 mapfile -d '' BACKUPER < <(find "$MAL" -maxdepth 1 -type f -name 'chartle-*.db' -printf '%T@ %p\0' | sort -zrn)
 for post in "${BACKUPER[@]:BEHALL}"; do
   rm -f -- "${post#* }"
 done
 
-# 5. Rör kvittofilen – SIST, så att den bara uppdateras när hela kedjan
-#    gick igenom (ögonblicksbild, uthämtning, verifiering, rotation).
-#    Tidsstämpeln på den filen är därför ett ärligt svar på frågan
-#    "när lyckades backupen senast?" – en backupfil på disk bevisar bara
-#    att skriptet en gång kom halvvägs.
+# 6. Rör kvittofilen – SIST, så att den bara uppdateras när hela kedjan
+#    gick igenom (ögonblicksbild, uthämtning, verifiering, offsite, rotation).
 touch "$MAL/.senast-lyckad"
 
 echo "Backup klar: $FIL ($(du -h "$FIL" | cut -f1), $ANTAL resultat)"
