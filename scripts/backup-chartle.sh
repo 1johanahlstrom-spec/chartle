@@ -20,6 +20,7 @@
 # =========================================================
 
 set -euo pipefail          # avbryt vid minsta fel, även i en pipe
+umask 077                  # backupen innehåller player_id-UUID:n — aldrig världsläsbar
 
 REPOROT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPOROT"             # cron startar inte nödvändigtvis i projektkatalogen
@@ -28,18 +29,35 @@ MAL="${MAL:-$HOME/chartle-backup}"
 BEHALL="${BEHALL:-14}"     # antal backuper att spara
 OFFSITE_TARGET="${OFFSITE_TARGET:-}"
 
+if ! [[ "$BEHALL" =~ ^[1-9][0-9]*$ ]]; then
+  echo "FEL: BEHALL måste vara ett positivt heltal (fick '$BEHALL')" >&2
+  exit 2
+fi
+
 mkdir -p "$MAL"
+chmod 700 -- "$MAL"
+
+# Förhindra att en manuell backup och nattens cron-jobb krockar på /data.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$MAL/.backup.lock"
+  if ! flock -w 30 9; then
+    echo "FEL: en annan backup pågår redan." >&2
+    exit 1
+  fi
+fi
+
 FIL="$MAL/chartle-$(date +%F-%H%M%S).db"
+TMP_IN_CONTAINER="/data/backup-$$.db"
 KOPIERAD=0
 
 cleanup() {
-  docker compose exec -T --user chartle api rm -f /data/backup.db >/dev/null 2>&1 || true
+  docker compose exec -T --user chartle api rm -f "$TMP_IN_CONTAINER" >/dev/null 2>&1 || true
   if [[ "$KOPIERAD" -eq 0 ]]; then rm -f -- "$FIL"; fi
 }
 trap cleanup EXIT
 
 # Kontrollera att containern faktiskt kör – annars blir felet kryptiskt.
-if [[ -z "$(docker compose ps -q api)" ]]; then
+if [[ -z "$(docker compose ps --status running -q api)" ]]; then
   echo "FEL: API-tjänsten kör inte. Starta med: docker compose up -d" >&2
   exit 1
 fi
@@ -47,22 +65,24 @@ fi
 # 1. Skriv en konsistent ögonblicksbild inne i containern.
 #    --user chartle, inte root: /data ägs av användaren chartle och
 #    containern kör med read_only: true + no-new-privileges.
-docker compose exec -T --user chartle api python - <<'PY'
+docker compose exec -T --user chartle api python - "$TMP_IN_CONTAINER" <<'PY'
 import os
 import sqlite3
+import sys
 from contextlib import closing
 
-if os.path.exists("/data/backup.db"):
-    os.remove("/data/backup.db")          # rester från ett avbrutet försök
+target = sys.argv[1]
+if os.path.exists(target):
+    os.remove(target)          # rester från ett avbrutet försök
 with closing(sqlite3.connect("/data/chartle.db", timeout=10)) as db:
     db.execute("PRAGMA busy_timeout = 10000")
-    db.execute("VACUUM INTO '/data/backup.db'")
+    db.execute("VACUUM INTO ?", (target,))
 PY
 
 # 2. Hämta ut den, begränsa läsrättigheter (innehåller player_id-UUID:n) och städa.
-docker compose cp api:/data/backup.db "$FIL"
+docker compose cp "api:${TMP_IN_CONTAINER}" "$FIL"
 chmod 600 -- "$FIL"
-docker compose exec -T --user chartle api rm -f /data/backup.db
+docker compose exec -T --user chartle api rm -f "$TMP_IN_CONTAINER"
 
 # 3. Verifiera att backupen går att läsa. En backup man aldrig provat
 #    är en gissning, inte en backup.

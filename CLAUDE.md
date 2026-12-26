@@ -55,19 +55,23 @@ egenhostat Python/SQLite-API för leaderboarden. Full beskrivning i README.md.
 - **Två separata tak på poängen.** `MAX_R` i `docs/game.js` kapar varje runda
   vid ±10R — R har annars ingen gräns åt något håll, eftersom nämnaren är
   stoppavståndet (2 %-stopp på pussel 1246 ger okappat +224,5R, ett gap ned
-  ger -31,2R). Capen måste vara symmetrisk. `MAX_DAY_R` i `server/app.py`
-  ligger kvar på 300 trots att en capad klient max kan skicka 50R: en spelare
-  med cachad app.js från före capen kan fortfarande räkna fram 251R, och att
-  avvisa den med 400 vore att straffa någon för vår deploy. Ändras `MAX_DAY_R`
-  byggs `scores` om vid start; SQLite kan inte ALTER:a en CHECK-constraint.
+  ger -31,2R). Capen måste vara symmetrisk. `MAX_DAY_R` i `server/app.py` är
+  `50.0` (5 × 10R) för nya inskick och `MAX_BACKDATE_DAYS = 1` tillåter bara
+  idag och igår (marginal vid midnatt). `DB_MAX_DAY_R` i SQL-schemat ligger kvar
+  på `300.0` så att eventuella historiska rader från före capen alltid överlever
+  uppstart och tabellmigreringar. Ändras `DB_MAX_DAY_R` byggs `scores` om vid
+  start; SQLite kan inte ALTER:a en CHECK-constraint.
 - **localStorage-schema v4.** `docs/storage.js` importerar den äldre nyckeln
-  `chartle` vid första start. Ändra sparningen via `ChartleStorage.update` så
-  att läsning, rundkontroll och skrivning delar samma lås i alla flikar.
-  `chartle-v4` rymmer livstidsstatistik och de senaste 30 speldagarna.
-  Migreringen bevarar totalsumman och rättar felräknade nolldagar i kvarvarande
-  historik. `visibleStreak` beräknas vid visning utan att skriva över
-  `state.streak` på disk. Nya rundor lagrar även `long5R` för jämförelsen i
-  dagssummeringen.
+  `chartle` vid första start och stödjer export/import med förhandsvisning och
+  bekräftelse för enhetsbyte. Ändra sparningen via `ChartleStorage.update` så
+  att läsning, rundkontroll och skrivning delar samma lås i alla flikar (med
+  reservväg om både Web Locks och IndexedDB är blockerade). `chartle-v4` rymmer
+  livstidsstatistik (inkl. stoppnivåer 2/5/8 %, vinst/förlust-snitt, bolagstyp
+  samt färgblind palett och log-skala) och de senaste 30 speldagarna.
+  Migreringen bevarar totalsumman, fyller i saknade fält ur kvarvarande dagar
+  och rättar felräknade nolldagar. `visibleStreak` beräknas vid visning utan att
+  skriva över `state.streak` på disk. Nya rundor lagrar även `category` och
+  `long5R` för statistiken och jämförelsen i dagssummeringen.
 - **Avnoterade tickers**: yfinance tappar historik när bolag avnoteras
   (WBA → ersatt med KHC, SQ → XYZ). Kör om `fetch_data.py` med ersättare om
   fler försvinner. Skriptet avbryter om <90 % av tickerna ger data, så en

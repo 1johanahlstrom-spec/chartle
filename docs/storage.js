@@ -41,23 +41,66 @@ const ChartleStorage = (() => {
 
   // Web Locks kräver en säker kontext. På exempelvis en lokal HTTP-adress
   // serialiserar en IndexedDB-skrivtransaktion samma synkrona operation.
+  // Om även IndexedDB är blockerat (t.ex. strikt privatläge) körs operationen
+  // direkt mot localStorage i stället för att sparningen slutar fungera.
   function exclusive(action) {
     if (navigator.locks) return navigator.locks.request(key, action);
+    if (typeof indexedDB === "undefined") {
+      return Promise.resolve().then(action);
+    }
     return new Promise((resolve, reject) => {
-      const open = indexedDB.open("chartle-lock", 1);
-      open.onupgradeneeded = () => open.result.createObjectStore("lock");
-      open.onerror = () => reject(open.error);
+      let open;
+      try {
+        open = indexedDB.open("chartle-lock", 1);
+      } catch {
+        try { resolve(action()); } catch (err) { reject(err); }
+        return;
+      }
+      let settled = false;
+      const fallback = () => {
+        if (settled) return;
+        settled = true;
+        try { resolve(action()); } catch (err) { reject(err); }
+      };
+      open.onupgradeneeded = () => {
+        if (!open.result.objectStoreNames.contains("lock")) {
+          open.result.createObjectStore("lock");
+        }
+      };
+      open.onerror = fallback;
+      open.onblocked = fallback;
       open.onsuccess = () => {
+        if (settled) { open.result.close(); return; }
         const db = open.result;
-        const tx = db.transaction("lock", "readwrite");
-        let result, error;
+        let tx;
+        try {
+          tx = db.transaction("lock", "readwrite");
+        } catch {
+          db.close();
+          fallback();
+          return;
+        }
+        let result, error, ran = false;
         tx.objectStore("lock").get(key).onsuccess = () => {
+          ran = true;
           try { result = action(); } catch (err) { error = err; tx.abort(); }
         };
-        tx.oncomplete = () => { db.close(); resolve(result); };
-        tx.onabort = () => { db.close(); reject(error || tx.error); };
+        tx.oncomplete = () => { db.close(); if (!settled) { settled = true; resolve(result); } };
+        tx.onabort = () => {
+          db.close();
+          if (settled) return;
+          if (!ran) { fallback(); return; }
+          settled = true;
+          reject(error || tx.error);
+        };
       };
     });
+  }
+
+  function pruneAndEncode(state) {
+    const days = Object.keys(state.days).map(Number).sort((a, b) => b - a);
+    for (const day of days.slice(keepDays)) delete state.days[day];
+    return JSON.stringify(state);
   }
 
   function update(edit = () => false) {
@@ -65,13 +108,55 @@ const ChartleStorage = (() => {
       const encoded = localStorage.getItem(key);
       const state = decode(encoded ?? localStorage.getItem("chartle"));
       const changed = edit(state);
-      const days = Object.keys(state.days).map(Number).sort((a, b) => b - a);
-      for (const day of days.slice(keepDays)) delete state.days[day];
-      const next = JSON.stringify(state);
+      const next = pruneAndEncode(state);
       if (next !== encoded) localStorage.setItem(key, next);
       return { state, changed };
     });
   }
 
-  return { key, read, update, empty: () => decode(null) };
+  function exportData() {
+    return JSON.stringify(read(), null, 2);
+  }
+
+  function parseBackup(rawText) {
+    if (typeof rawText !== "string" || !rawText.trim()) {
+      throw new Error("Tom säkerhetskopia");
+    }
+    let parsed;
+    try { parsed = JSON.parse(rawText); }
+    catch { throw new Error("Ogiltig JSON i säkerhetskopian"); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
+        (!parsed.days && !parsed.stats && !parsed.playerId)) {
+      throw new Error("Filen liknar inte en Chartle-sparning");
+    }
+    const state = decode(JSON.stringify(parsed));
+    return {
+      state,
+      summary: {
+        playerName: state.playerName || "",
+        playerId: state.playerId,
+        days: state.stats?.days || 0,
+        totalR: state.totalR || 0,
+        streak: ChartleGame.visibleStreak(
+          state.streak,
+          state.lastPlayedDay,
+          ChartleGame.stockholmDayIndex(),
+        ),
+      },
+    };
+  }
+
+  function importData(rawText) {
+    let parsed;
+    try { parsed = parseBackup(rawText); }
+    catch (err) { return Promise.reject(err); }
+    return exclusive(() => {
+      const state = decode(JSON.stringify(parsed.state));
+      const next = pruneAndEncode(state);
+      localStorage.setItem(key, next);
+      return { state, changed: true };
+    });
+  }
+
+  return { key, read, update, exportData, parseBackup, importData, empty: () => decode(null) };
 })();

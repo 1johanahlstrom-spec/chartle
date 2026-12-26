@@ -82,8 +82,10 @@ men andra okrypterade HTTP-adresser gör det inte eftersom service workers kräv
 en säker kontext.
 
 Tangentbord: <kbd>L</kbd> long, <kbd>S</kbd> short, <kbd>A</kbd> avstå,
-<kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> stop 2/5/8 %, mellanslag hoppar över
-utspelningen, <kbd>Enter</kbd> går vidare.
+<kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> stop 2/5/8 %, <kbd>G</kbd> log-skala,
+mellanslag hoppar över utspelningen, <kbd>Enter</kbd> går vidare. I
+dagssummeringen växlar <kbd>1</kbd>–<kbd>5</kbd> och <kbd>←</kbd>/<kbd>→</kbd>
+mellan dagens fem rundor.
 
 ## Bygga och kontrollera nästa pusselbank
 
@@ -94,13 +96,18 @@ cd pipeline
 ../venv/bin/python fetch_data.py      # laddar ner rådata → rawdata-bundle.pkl
 ../venv/bin/python build_puzzles.py --output ../puzzles-next
 python3 build_puzzles.py --check ../puzzles-next
+python3 build_puzzles.py --stats ../puzzles-next
 ```
 
 Samma rådata och publiceringshistorik ger samma urval (seed 42).
 Det publicerade v1-setet är 751 long / 449 short / 625 neutral efter att pussel
-1480 korrigerades från ett felaktigt short-facit till long. Nästa serie (v2) har
-en jämnare fördelning (625 long / 550 short / 650 neutral), kapad svansvikt i
-kvalitetspoängen samt inbyggd split- och OHLCV-kontroll direkt vid kandidatvalet.
+1480 korrigerades från ett felaktigt short-facit till long. Nästa serie (v2)
+använder ett **helt utfallsblint urval** utan dödzon (kandidater väljs enbart på
+synlig likviditet, kvalitet och decennie-/tickerspridning utan att titta på
+framtida avkastning), stratifierad dagordning utan ticker-dubbletter samma dag
+eller två dagar i rad samt inbyggd split- och OHLCV-kontroll direkt vid
+kandidatvalet. Kör `--stats` mot en bank för att granska fördelning, blinda
+strategiers väntevärde och synliga egenskaper per utfall.
 Generatorn utesluter hela perioden från första synliga dagen till sista
 utfallsdagen för varje tidigare pussel i samma ticker.
 Den läser `docs/puzzles` och versionskatalogerna `docs/puzzles-vN` automatiskt.
@@ -146,17 +153,23 @@ URL:en blir ny. `repair_splits.py --apply` vägrar annars utan
   hundradelar av R. En dag med totalt R ≥ 0 förlänger streaken, förlust eller missad
   dag nollar den. Σ i headern är ackumulerad R över alla spelade dagar.
 - **Statistik** (📊 i headern): spelade dagar, andel positiva dagar, snitt-R
-  per dag, bästa dag, längsta streak och träffprocent per riktning. Siffrorna
-  aggregeras i `state.stats` när en dag spelats klart, eftersom `state.days`
-  bara behåller de 30 senaste dagarna.
+  per dag, bästa dag, längsta streak, snittvinst/snittförlust och profit factor,
+  interaktiv 30-dagars R-kurva, träffprocent per riktning, stoppnivå (2/5/8 %)
+  och bolagstyp, färgblind palett samt export/import med bekräftelse för
+  enhetsbyte. Siffrorna aggregeras i `state.stats` när en dag spelats klart,
+  eftersom `state.days` bara behåller de 30 senaste dagarna.
 - **Facit och jämförelse.** Redan före beslut förhandsvisas vald stoppnivå i
-  diagrammet och Y-axeln ser till att stoppen aldrig klipps ur bild. En vertikal
-  skiljelinje markerar beslutsdagen och en diamant markerar utgångskursen.
-  Facit förklarar vilken dag positionen stängdes och hur priset gav rundans R.
-  Dagssummeringen visar de fem rundorna (klickbara för eftergranskning i
-  diagrammet) och skillnaden mot att välja Long med 5 % stopp i varje runda.
-  Jämförelsen sparas tillsammans med nya rundor så att den också går att läsa
-  offline.
+  diagrammet (och vid hover/fokus på Long/Short visas dessutom riskzon och
+  +1R/+2R-nivåer), Y-axeln ser till att stoppen aldrig klipps ur bild, en
+  log-skala-växlare (<kbd>G</kbd>) hjälper i paraboliska charts och ett
+  interaktivt hårkors visar exakta OHLC-nivåer, relativ volym mot Vol20 och
+  MA10/MA20. En vertikal skiljelinje markerar beslutsdagen och
+  en diamant markerar utgångskursen. Facit förklarar vilken dag positionen
+  stängdes och hur priset gav rundans R. Dagssummeringen visar de fem rundorna
+  (klickbara eller via <kbd>1</kbd>–<kbd>5</kbd> för eftergranskning med diagram
+  och facittext), nedräkning till nästa Chartle och skillnaden mot att välja
+  Long med 5 % stopp i varje runda. Övningsrundor växlar direkt utan
+  sidomladdning och behåller vald stoppnivå.
 
 ## Leaderboard
 
@@ -185,9 +198,11 @@ dagar. Snittlistan kräver minst 3 dagar — annars toppas den av den som spelat
 exakt en bra dag, vilket är precis den snedfördelningen den finns för.
 
 **Leaderboarden är inte fusksäker.** Servern ser aldrig ett pussel — den tar
-emot ett tal. Det finns spärrar mot de billiga attackerna (poängtak ±300R,
-dagen måste ha inträffat, 10 inskick per timme och IP, ett resultat per spelare
-och dag), men den som vill fuska kan fortfarande göra det.
+emot ett tal. Det finns spärrar mot de billiga attackerna (poängtak ±50R för nya
+inskick, bara dagens och gårdagens speldag accepteras, 10 inskick per timme och
+IP med `Retry-After`, begränsad trådpool och ködjup, lättvikts-cache på
+leaderboard-GET, max 16 KB kropp i Caddy, ett resultat per spelare och dag), men
+den som vill fuska kan fortfarande göra det.
 
 Rate limitingen kräver att API:t ser den riktiga klientadressen. Tailscale
 Funnel skickar den i `X-Forwarded-For`; Caddy har `trusted_proxies` för
@@ -195,16 +210,15 @@ loopback/Tailscale och sätter `X-Real-IP` från `{client_ip}`. Utan den kedjan
 skulle alla spelare dela på samma kvot. Verifiera gärna med två olika
 utgående adresser efter en deploy — 429 ska slå till per klient, inte globalt.
 Listorna skickar aldrig ut spelarens UUID; servern markerar i stället den egna
-raden med `"me": true` utifrån `X-Player-Id`.
+raden med `"me": true` utifrån `X-Player-Id`. Lika poäng delar placering
+(`RANK()`).
 
-Poängtaket är **härlett ur pusseldatan, inte gissat**: R-multipeln har ingen
-övre gräns eftersom nämnaren är stoppavståndet, och ett 2 %-stopp på
-GME-squeezen 2021-02-23 ger +224,5R på en enda runda. Perfekt spel ger som
-mest 251,4R på en dag. Sänk aldrig `MAX_DAY_R` i `server/app.py` utan att
-först cappa R i `computeR` — då avvisas ärligt spelade resultat med 400, och
-spelaren fastnar i "Kunde inte skicka in". Ändras taket byggs `scores`-tabellen
-om automatiskt vid nästa start (SQLite kan inte ALTER:a en CHECK-constraint). Riktig fusksäkerhet
-kräver att servern håller facit och räknar poängen — se "Senare".
+Poängtaket är **härlett ur spelreglerna**: `computeR` kapar varje runda vid ±10R
+(`MAX_R` i `docs/game.js`), så nya inskick kan som mest vara ±50R (`MAX_DAY_R`
+i `server/app.py`). SQL-schemat behåller `DB_MAX_DAY_R = 300.0` så att eventuella
+historiska rader från före capen alltid överlever uppstart och migreringar.
+Riktig fusksäkerhet kräver att servern håller facit och räknar poängen — se
+"Senare".
 
 ## Köra hela Chartle med Docker och Tailscale Funnel
 
@@ -287,8 +301,9 @@ Torrkörning verifierar filen utan att ändra databasen:
 ./scripts/restore-chartle.sh ~/chartle-backup/chartle-ÅÅÅÅ-MM-DD-HHMMSS.db
 ```
 
-Lägg till `--apply` för att stoppa API:t, ersätta databasen utan kvarvarande
-WAL-filer och starta tjänsten igen. Ta alltid en ny backup först. Prova denna
+Lägg till `--apply` för att automatiskt ta en säkerhetskopia av nuvarande
+databas, stoppa API:t, ersätta databasen utan kvarvarande WAL-filer och starta
+tjänsten igen (`--no-backup` hoppar över för-backupen). Prova denna
 restorekedja regelbundet på en separat testinstallation.
 
 ### Ingen cron för datan

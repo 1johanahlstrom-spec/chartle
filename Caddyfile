@@ -12,6 +12,10 @@
 	encode zstd gzip
 
 	handle /api/* {
+		# Stoppa överstora anrop redan i proxy-lagret innan de når Python.
+		request_body {
+			max_size 16KB
+		}
 		reverse_proxy api:8080 {
 			# Utan detta ser API:t bara Caddys container-IP, och rate
 			# limitingen skulle råka gälla alla spelare gemensamt. {client_ip}
@@ -39,6 +43,10 @@
 	# Manifestet ska, liksom service workern ovan, upptäcka nya deployer snabbt.
 	@manifest path /manifest.webmanifest
 	header @manifest Cache-Control "no-cache"
+
+	# Ikoner och OG-bild kan cachas ett dygn utan att låsa uppdateringar i ett år.
+	@media path *.svg *.png
+	header @media Cache-Control "public, max-age=86400"
 
 	header {
 		Referrer-Policy "strict-origin-when-cross-origin"

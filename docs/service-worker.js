@@ -4,21 +4,28 @@
 //
 // Cachen är delad i två: SHELL_CACHE förnyas vid varje frontend-deploy, medan
 // ASSET_CACHE behåller oföränderliga pussel och ikoner mellan deployer.
-const SHELL_CACHE = "chartle-shell-v11";
+const SHELL_CACHE = "chartle-shell-v13";
 const ASSET_CACHE = "chartle-assets-v1";
+const MAX_CACHED_PUZZLES = 100;
+const TRIM_EVERY_N_CACHES = 20;
+let cachedPuzzlesSinceTrim = 0;
 const APP_SHELL = [
   "./",
-  "style.css?v=11",
-  "config.js?v=11",
-  "game.js?v=11",
-  "chart.js?v=11",
-  "storage.js?v=11",
-  "app.js?v=11",
-  "pwa.js?v=11",
+  "style.css?v=13",
+  "config.js?v=13",
+  "game.js?v=13",
+  "chart.js?v=13",
+  "storage.js?v=13",
+  "app.js?v=13",
+  "pwa.js?v=13",
+  "manifest.webmanifest",
+];
+const STATIC_ASSETS = [
   "favicon.svg",
   "icon-192.png",
   "icon-512.png",
-  "manifest.webmanifest",
+  "icon-maskable-192.png",
+  "icon-maskable-512.png",
 ];
 
 const PUZZLE_PATH = /^\/puzzles(?:-v\d+)?\/\d+\.json$/;
@@ -31,6 +38,13 @@ async function networkFirst(request, cacheName, cacheKey = request) {
       // En full kvot ska inte göra ett lyckat nätvarv till ett fel — spelet
       // fungerar även om just den här filen inte kunde sparas offline.
       await cache.put(cacheKey, response.clone()).catch(() => {});
+      return response;
+    }
+    // Under en deploy/omstart kan Caddy svara 502/503/504 — serva hellre
+    // cachat skal än en felsida.
+    if (response.status >= 500) {
+      const cached = await caches.match(cacheKey);
+      if (cached) return cached;
     }
     return response;
   } catch (error) {
@@ -40,19 +54,59 @@ async function networkFirst(request, cacheName, cacheKey = request) {
   }
 }
 
-async function cacheFirst(request, cacheName) {
+async function cacheFirst(request, cacheName, isPuzzle = false) {
   const cached = await caches.match(request);
   if (cached) return cached;
   const response = await fetch(request);
   if (response.ok) {
     const cache = await caches.open(cacheName);
     await cache.put(request, response.clone()).catch(() => {});
+    if (isPuzzle) {
+      cachedPuzzlesSinceTrim += 1;
+      if (cachedPuzzlesSinceTrim >= TRIM_EVERY_N_CACHES) {
+        cachedPuzzlesSinceTrim = 0;
+        trimAssetCache().catch(() => {});
+      }
+    }
   }
   return response;
 }
 
+async function precacheMissing(cacheName, urls) {
+  const cache = await caches.open(cacheName);
+  await Promise.allSettled(urls.map(async (url) => {
+    if (await cache.match(url)) return;
+    await cache.add(url);
+  }));
+}
+
+async function trimAssetCache(keepVersionByDir = null) {
+  const cache = await caches.open(ASSET_CACHE);
+  const requests = await cache.keys();
+  const puzzles = [];
+  const toDelete = [];
+  for (const req of requests) {
+    const url = new URL(req.url);
+    if (!PUZZLE_PATH.test(url.pathname)) continue;
+    const dir = url.pathname.split("/")[1];
+    const expectedVersion = keepVersionByDir?.get(dir);
+    if (expectedVersion && url.search !== expectedVersion) {
+      toDelete.push(req);
+    } else {
+      puzzles.push(req);
+    }
+  }
+  if (puzzles.length > MAX_CACHED_PUZZLES) {
+    toDelete.push(...puzzles.slice(0, puzzles.length - MAX_CACHED_PUZZLES));
+  }
+  await Promise.allSettled(toDelete.map((req) => cache.delete(req)));
+}
+
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(SHELL_CACHE).then((cache) => cache.addAll(APP_SHELL)));
+  event.waitUntil(Promise.all([
+    caches.open(SHELL_CACHE).then((cache) => cache.addAll(APP_SHELL)),
+    precacheMissing(ASSET_CACHE, STATIC_ASSETS),
+  ]));
   self.skipWaiting();
 });
 
@@ -61,6 +115,7 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(keys.filter((key) => !keep.has(key)).map((key) => caches.delete(key))))
+      .then(() => trimAssetCache())
       .then(() => self.clients.claim())
   );
 });
@@ -83,7 +138,7 @@ self.addEventListener("fetch", (event) => {
   // Pussel är oföränderliga under sin versions-URL (?v=, se game.js) och kan
   // därför cachas separat så att de överlever vanliga frontend-deployer.
   if (PUZZLE_PATH.test(url.pathname)) {
-    event.respondWith(cacheFirst(request, ASSET_CACHE));
+    event.respondWith(cacheFirst(request, ASSET_CACHE, true));
     return;
   }
 
@@ -104,19 +159,24 @@ self.addEventListener("fetch", (event) => {
 self.addEventListener("message", (event) => {
   if (event.data?.type !== "CACHE_PUZZLES" || !Array.isArray(event.data.urls)) return;
   const scope = new URL(self.registration.scope);
+  const versionByDir = new Map();
   const urls = event.data.urls.flatMap((raw) => {
     try {
       const url = new URL(raw, scope);
       // Query-strängen (pusselsetets version) behålls med flit: annars
       // förhämtas en annan URL än app.js faktiskt hämtar.
-      return url.origin === scope.origin && PUZZLE_PATH.test(url.pathname)
-        ? [url.href]
-        : [];
+      if (url.origin === scope.origin && PUZZLE_PATH.test(url.pathname)) {
+        const dir = url.pathname.split("/")[1];
+        if (url.search) versionByDir.set(dir, url.search);
+        return [url.href];
+      }
+      return [];
     } catch {
       return [];
     }
   });
-  // Ett trasigt pussel får inte hindra de övriga fyra från att bli offlinebara.
-  event.waitUntil(caches.open(ASSET_CACHE).then((cache) =>
-    Promise.allSettled(urls.map((url) => cache.add(url)))));
+  // Hämta bara pussel som inte redan ligger i cachen, och rensa äldre versioner.
+  event.waitUntil(
+    precacheMissing(ASSET_CACHE, urls).then(() => trimAssetCache(versionByDir))
+  );
 });

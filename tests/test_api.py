@@ -1,11 +1,12 @@
 import json
+import math
+import socket
 import sqlite3
 import tempfile
 import threading
 import unittest
 import uuid
 from contextlib import closing
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
@@ -13,14 +14,19 @@ from urllib.request import Request, urlopen
 
 import server.app as app
 from server.app import (
+    DB_MAX_DAY_R,
     LEADERBOARD_WINDOW_DAYS,
+    MAX_BACKDATE_DAYS,
     MAX_DAY_R,
     MIN_DAYS_FOR_AVERAGE,
+    BoundedThreadingHTTPServer,
     ChartleHandler,
     RateLimiter,
     average_leaderboard,
     cached_database_healthy,
     clear_health_cache,
+    clear_leaderboard_cache,
+    clean_score,
     current_puzzle_no,
     database_healthy,
     init_db,
@@ -50,6 +56,7 @@ class LeaderboardTest(unittest.TestCase):
         insert_score(
             {"day": day, "player_id": player_id, "name": name, "day_r": day_r},
             self.db_path,
+            max_backdate_days=None,
         )
 
     @staticmethod
@@ -91,22 +98,49 @@ class LeaderboardTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.score(1, self.alice, "Alice", MAX_DAY_R + 1)
 
-    def test_invisible_and_bidi_name_characters_are_rejected(self):
-        for bad_name in ("\u200b", "Ada\u202e", "Ada\x7f", "Ada\u200e"):
+    def test_invisible_bidi_and_zalgo_name_characters_are_rejected(self):
+        for bad_name in (
+            "\u200b",
+            "Ada\u202e",
+            "Ada\x7f",
+            "Ada\u200e",
+            "A\u0300\u0301\u0302",
+            "\u0301Ada",
+            "A\u20dd",
+        ):
             with self.subTest(name=repr(bad_name)), self.assertRaises(ValueError):
                 self.score(1, self.alice, bad_name, 1)
 
-    def test_future_days_are_rejected(self):
-        """Ingen ska kunna fylla listan för dagar som inte inträffat än."""
-        future = current_puzzle_no() + 5
+        # Normala diakriter (även NFD-klistrade) och enkel emoji med variation selector godkänns.
+        _, _, nfc_name, _ = clean_score(
+            {"day": current_puzzle_no(), "player_id": self.alice, "name": "A\u030asa ❤️", "day_r": -0.001}
+        )
+        self.assertEqual(nfc_name, "Åsa ❤️")
+        _, _, _, zero_r = clean_score(
+            {"day": current_puzzle_no(), "player_id": self.alice, "name": "Ada", "day_r": -0.001}
+        )
+        self.assertEqual(zero_r, 0.0)
+        self.assertEqual(math.copysign(1.0, zero_r), 1.0)
+
+    def test_future_and_backdated_days_are_rejected(self):
+        """Ingen ska kunna boka framtida dagar eller bakåtdatera veckor gamla resultat."""
+        today = current_puzzle_no()
         with self.assertRaises(ValueError):
-            self.score(future, self.alice, "Alice", 1)
-        self.score(current_puzzle_no(), self.alice, "Alice", 1)
+            insert_score({"day": today + 5, "player_id": self.alice, "name": "Alice", "day_r": 1}, self.db_path)
         with self.assertRaises(ValueError):
-            self.score(current_puzzle_no() + 1, self.bob, "Bob", 1)
+            insert_score({"day": today + 1, "player_id": self.bob, "name": "Bob", "day_r": 1}, self.db_path)
+        # Idag och igår (marginal vid midnatt) accepteras.
+        insert_score({"day": today, "player_id": self.alice, "name": "Alice", "day_r": 1}, self.db_path)
+        if today > 1:
+            insert_score({"day": today - 1, "player_id": self.alice, "name": "Alice", "day_r": 1}, self.db_path)
+        # Äldre än MAX_BACKDATE_DAYS avvisas.
+        too_old = today - MAX_BACKDATE_DAYS - 1
+        if too_old >= 1:
+            with self.assertRaises(ValueError):
+                insert_score({"day": too_old, "player_id": self.bob, "name": "Bob", "day_r": 1}, self.db_path)
 
     def test_absurd_scores_are_rejected(self):
-        for bad in (301, -301, 10 ** 400, float("inf"), float("nan")):
+        for bad in (MAX_DAY_R + 0.01, -(MAX_DAY_R + 0.01), 301, -301, 10 ** 400, float("inf"), float("nan")):
             with self.subTest(day_r=bad), self.assertRaises(ValueError):
                 self.score(1, self.alice, "Alice", bad)
 
@@ -127,7 +161,7 @@ class LeaderboardTest(unittest.TestCase):
         """En lyckoträff ska blekna, inte låsa listan för alltid."""
         old = current_puzzle_no() - LEADERBOARD_WINDOW_DAYS - 1
         if old >= 1:
-            self.score(old, self.alice, "Alice", 250)
+            self.score(old, self.alice, "Alice", 50)
         self.score(self.recent(0), self.bob, "Bob", 3)
         rows = total_leaderboard(25, self.db_path)
         self.assertEqual([row["name"] for row in rows], ["Bob"])
@@ -149,12 +183,30 @@ class LeaderboardTest(unittest.TestCase):
         """Annars toppas snittlistan av den som spelat exakt en bra dag."""
         self.score(self.recent(0), self.alice, "Endagsunder", 10)
         self.assertEqual(average_leaderboard(25, self.db_path), [])
+        ranked = window_leaderboard_with_rank(25, self.db_path, "average", me_id=self.alice)
+        self.assertEqual(ranked["min_days"], MIN_DAYS_FOR_AVERAGE)
+        self.assertEqual(ranked["my_days"], 1)
+        self.assertIsNone(ranked["me"])
 
         for offset in range(MIN_DAYS_FOR_AVERAGE):
             self.score(self.recent(offset), self.bob, "Bob", 1)
         self.assertEqual(
             [row["name"] for row in average_leaderboard(25, self.db_path)], ["Bob"]
         )
+
+    def test_ties_share_the_same_rank(self):
+        """Lika poäng ger delad placering (RANK), inte slumpmässig UUID-tiebreak."""
+        today = self.recent(0)
+        charlie = str(uuid.uuid4())
+        self.score(today, self.alice, "Alice", 4.0)
+        self.score(today, self.bob, "Bob", 4.0)
+        self.score(today, charlie, "Charlie", 2.0)
+
+        today_res = today_leaderboard_with_rank(today, 25, self.db_path)
+        self.assertEqual([r["rank"] for r in today_res["rows"]], [1, 1, 3])
+
+        window_res = window_leaderboard_with_rank(25, self.db_path, "total")
+        self.assertEqual([r["rank"] for r in window_res["rows"]], [1, 1, 3])
 
     def test_leaderboard_with_rank_reports_player_outside_top_limit(self):
         today = self.recent(0)
@@ -181,11 +233,13 @@ class LeaderboardTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             window_leaderboard(25, self.db_path, "day_r DESC; DROP TABLE scores")
 
-    def test_extreme_but_playable_scores_are_accepted(self):
+    def test_max_capped_day_score_is_accepted_and_above_rejected(self):
         today = current_puzzle_no()
-        self.score(today, self.alice, "Alice", 251.4)
+        self.score(today, self.alice, "Alice", MAX_DAY_R)
         rows = today_leaderboard(today, 25, self.db_path)
-        self.assertEqual(rows[0]["day_r"], 251.4)
+        self.assertEqual(rows[0]["day_r"], MAX_DAY_R)
+        with self.assertRaises(ValueError):
+            self.score(today, self.bob, "Bob", MAX_DAY_R + 0.5)
 
     def test_player_ids_are_never_public(self):
         """UUID:t är spelarens hemliga nyckel — listan får bara visa "me"."""
@@ -220,9 +274,54 @@ class LeaderboardTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'index'"
                 ).fetchall()
             }
-        self.assertIn(f"BETWEEN {-MAX_DAY_R:g} AND {MAX_DAY_R:g}", schema)
+        self.assertIn(f"BETWEEN {-DB_MAX_DAY_R:g} AND {DB_MAX_DAY_R:g}", schema)
         self.assertIn("scores_day_r_idx", indexes)
         self.assertIn("scores_player_idx", indexes)
+
+    def test_latest_name_subquery_uses_player_index_without_temp_sort(self):
+        self.score(self.recent(0), self.alice, "Alice", 2.0)
+        with closing(sqlite3.connect(self.db_path)) as db:
+            plan = "\n".join(
+                row[3]
+                for row in db.execute(
+                    """
+                    EXPLAIN QUERY PLAN
+                    SELECT latest.name
+                    FROM scores AS latest
+                    WHERE latest.player_id = ?
+                    ORDER BY latest.id DESC
+                    LIMIT 1
+                    """,
+                    (self.alice,),
+                ).fetchall()
+            )
+        self.assertIn("scores_player_idx", plan)
+        self.assertNotIn("TEMP B-TREE", plan)
+
+    def test_leaderboard_cache_hits_and_invalidates_on_write(self):
+        clear_leaderboard_cache()
+        today = self.recent(0)
+        self.score(today, self.alice, "Alice", 2.0)
+
+        calls = []
+        real_loader = app._load_today_snapshot
+
+        def counting(day, db_path=None):
+            calls.append(day)
+            return real_loader(day, db_path)
+
+        with mock.patch("server.app._load_today_snapshot", side_effect=counting):
+            first = today_leaderboard_with_rank(today, 25, self.db_path, me_id=self.alice)
+            second = today_leaderboard_with_rank(today, 25, self.db_path, me_id=self.bob)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(first["me"]["me"])
+            self.assertIsNone(second["me"])
+
+            # Nytt inskick invaliderar cachen direkt.
+            self.score(today, self.bob, "Bob", 5.0)
+            third = today_leaderboard_with_rank(today, 25, self.db_path, me_id=self.bob)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual([r["name"] for r in third["rows"]], ["Bob", "Alice"])
 
 
 class SchemaMigrationTest(unittest.TestCase):
@@ -262,11 +361,20 @@ class SchemaMigrationTest(unittest.TestCase):
 
     def test_new_limit_applies_after_the_rebuild(self):
         init_db(self.db_path)
+        # SQL-schemat behåller DB_MAX_DAY_R=300 för gamla för-cap-rader,
+        # medan insert_score validerar mot MAX_DAY_R=50 för nya inskick.
+        with closing(sqlite3.connect(self.db_path)) as db:
+            with db:
+                db.execute(
+                    "INSERT INTO scores(day, player_id, name, day_r) VALUES (?, ?, ?, ?)",
+                    (2, str(uuid.uuid4()), "Historisk", 251.4),
+                )
+        self.assertEqual(today_leaderboard(2, 25, self.db_path)[0]["day_r"], 251.4)
         insert_score(
-            {"day": 2, "player_id": str(uuid.uuid4()), "name": "Ny", "day_r": 251.4},
+            {"day": current_puzzle_no(), "player_id": str(uuid.uuid4()), "name": "Ny", "day_r": 50.0},
             self.db_path,
         )
-        self.assertEqual(today_leaderboard(2, 25, self.db_path)[0]["day_r"], 251.4)
+        self.assertEqual(today_leaderboard(current_puzzle_no(), 25, self.db_path)[0]["day_r"], 50.0)
 
     def test_rebuild_is_idempotent(self):
         init_db(self.db_path)
@@ -295,6 +403,14 @@ class RateLimiterTest(unittest.TestCase):
         limiter = RateLimiter(limit=1, window=0.0)
         self.assertTrue(limiter.check("1.2.3.4"))
         self.assertTrue(limiter.check("1.2.3.4"))
+
+    def test_check_with_retry_reports_positive_retry_after(self):
+        limiter = RateLimiter(limit=1, window=120.0)
+        self.assertEqual(limiter.check_with_retry("1.2.3.4"), (True, 0))
+        allowed, retry_after = limiter.check_with_retry("1.2.3.4")
+        self.assertFalse(allowed)
+        self.assertGreaterEqual(retry_after, 1)
+        self.assertLessEqual(retry_after, 120)
 
     def test_memory_is_bounded_by_max_keys(self):
         limiter = RateLimiter(limit=2, window=3600, max_keys=3)
@@ -364,13 +480,12 @@ class ApiHttpTest(unittest.TestCase):
         self.db_patch.start()
         self.limiter_patch.start()
         try:
-            self.server = ThreadingHTTPServer(("127.0.0.1", 0), ChartleHandler)
+            self.server = BoundedThreadingHTTPServer(("127.0.0.1", 0), ChartleHandler, max_workers=4)
         except PermissionError:
             self.db_patch.stop()
             self.limiter_patch.stop()
             self.tempdir.cleanup()
             self.skipTest("miljön tillåter inte lokala sockets")
-        self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
@@ -384,7 +499,7 @@ class ApiHttpTest(unittest.TestCase):
         clear_health_cache()
         self.tempdir.cleanup()
 
-    def request(self, method, path, body=None, headers=None):
+    def request_full(self, method, path, body=None, headers=None):
         data = body if isinstance(body, bytes) else (
             json.dumps(body).encode("utf-8") if body is not None else None
         )
@@ -395,11 +510,16 @@ class ApiHttpTest(unittest.TestCase):
         try:
             with urlopen(req, timeout=3) as resp:
                 raw = resp.read()
-                return resp.status, (json.loads(raw) if raw else None)
+                return resp.status, (json.loads(raw) if raw else None), dict(resp.headers.items())
         except HTTPError as err:
             raw = err.read()
+            resp_headers = dict(err.headers.items())
             err.close()
-            return err.code, (json.loads(raw) if raw else None)
+            return err.code, (json.loads(raw) if raw else None), resp_headers
+
+    def request(self, method, path, body=None, headers=None):
+        status, body, _ = self.request_full(method, path, body, headers)
+        return status, body
 
     def test_health_get_head_and_failure(self):
         status, body = self.request("GET", "/api/health")
@@ -460,13 +580,14 @@ class ApiHttpTest(unittest.TestCase):
         )
         self.assertEqual(status, 400)
 
-        # 429 efter 3 försök från samma X-Real-IP, medan annan IP går igenom
-        status, _ = self.request(
+        # 429 efter 3 försök från samma X-Real-IP, inkl. Retry-After-header
+        status, _, resp_headers = self.request_full(
             "POST", "/api/scores",
             {"day": today, "player_id": bob, "name": "Bob", "day_r": 1.0},
             {"X-Real-IP": "198.51.100.2"},
         )
         self.assertEqual(status, 429)
+        self.assertGreaterEqual(int(resp_headers.get("Retry-After", "0")), 1)
 
         status, _ = self.request(
             "POST", "/api/scores",
@@ -505,11 +626,35 @@ class ApiHttpTest(unittest.TestCase):
         self.assertEqual([r["name"] for r in plain], ["Bob", "Alice"])
         self.assertTrue(plain[1]["me"])
 
-        # 400 och 404 på ogiltiga GET/POST
+        # 400, 404 och 405 på ogiltiga anrop (inkl. OPTIONS + Allow-header)
         status, _ = self.request("GET", "/api/leaderboard/today?day=abc")
         self.assertEqual(status, 400)
         status, _ = self.request("POST", "/api/okand", {"x": 1})
         self.assertEqual(status, 404)
+        status, _, resp_headers = self.request_full("DELETE", "/api/scores")
+        self.assertEqual(status, 405)
+        self.assertIn("POST", resp_headers.get("Allow", ""))
+        status, body, resp_headers = self.request_full("OPTIONS", "/api/scores")
+        self.assertEqual(status, 405)
+        self.assertIn("error", body)
+        self.assertIn("GET", resp_headers.get("Allow", ""))
+
+    def test_overload_rejects_excess_connections_with_503(self):
+        # Fyll alla väntande platser i serverns semafor och verifiera direkt 503.
+        acquired = 0
+        while self.server._pending.acquire(blocking=False):
+            acquired += 1
+        try:
+            with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=2) as sock:
+                sock.sendall(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                raw = sock.recv(4096)
+            self.assertIn(b"503 Service Unavailable", raw)
+            self.assertIn(b"Retry-After: 5", raw)
+            _, _, body_bytes = raw.partition(b"\r\n\r\n")
+            self.assertIn("error", json.loads(body_bytes.decode("utf-8")))
+        finally:
+            for _ in range(acquired):
+                self.server._pending.release()
 
 
 if __name__ == "__main__":

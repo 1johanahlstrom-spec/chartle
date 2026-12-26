@@ -15,8 +15,9 @@ import time
 import unicodedata
 import uuid
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
@@ -25,27 +26,27 @@ from zoneinfo import ZoneInfo
 DB_PATH = Path(os.environ.get("CHARTLE_DB_PATH", "/data/chartle.db"))
 MAX_BODY_BYTES = 8_192
 MAX_LEADERBOARD_ROWS = 100
+MAX_WORKERS = 32
+MAX_PENDING_REQUESTS = MAX_WORKERS * 2
 SOCKET_TIMEOUT = 15.0
 HEALTH_CACHE_TTL = 5.0
+LEADERBOARD_CACHE_TTL = 30.0
+LEADERBOARD_CACHE_MAX_KEYS = 64
 
 # Måste stämma med EPOCH_DAYS och tidszonen i docs/game.js.
 EPOCH_DATE = datetime.date(2026, 7, 5)
 GAME_TZ = ZoneInfo("Europe/Stockholm")
 
-# Taket är HÄRLETT ur pusseldatan, inte gissat — det gamla på 40.0 byggde på
-# antagandet "fem rundor à som mest några R" och avvisade ärligt spelade
-# resultat. R-multipeln har ingen övre gräns: nämnaren är stoppavståndet, så
-# ett 2 %-stopp på GME-squeezen 2021-02-23 (pussel 1246, +449 % på tio dagar)
-# ger +224.5R på en enda runda. En simulering av computeR över alla 365 dagar
-# ger som mest 251.4R på en dag (Chartle #250). 60 av 365 dagar kan passera
-# 40R, och 8 av dem redan med default-stoppet 5 %.
-#
-# Sedan dess kapar computeR varje runda vid ±10R (MAX_R i docs/game.js), så en
-# capad klient kan aldrig skicka mer än 5 × 10 = 50R. Taket ligger ändå kvar på
-# 300: en spelare med cachad app.js från före capen kan fortfarande räkna fram
-# upp till 251R, och att avvisa den med 400 vore att straffa någon för vår
-# deploy. Sänk till 60 först när ingen kan tänkas köra okapad kod längre.
-MAX_DAY_R = 300.0
+# Tak för nya inskick: varje runda kapas vid ±10R i docs/game.js (5 × 10 = 50R).
+# DB_MAX_DAY_R ligger kvar på 300 i SQL-schemat så att eventuella historiska
+# rader från före capen (upp till 251.4R) alltid överlever uppstart och
+# tabellmigreringar utan CHECK-fel.
+MAX_DAY_R = 50.0
+DB_MAX_DAY_R = 300.0
+
+# Tillåt dagens dag samt gårdagen (marginal precis efter Stockholmsmidnatt),
+# men inte bakåtdatering av veckor gamla dagar i 30-dagarslistan.
+MAX_BACKDATE_DAYS = 1
 
 # Rate limiting per IP. Hindrar att någon fyller databasen med nya UUID:n.
 RATE_LIMIT = 10
@@ -53,8 +54,10 @@ RATE_WINDOW = 3600.0
 RATE_MAX_KEYS = 10_000
 
 # Avvisa kontrolltecken, osynliga formattecken (t.ex. zero-width space och
-# bidi-override \u202e), surrogat, privat bruk samt rad-/styckesbrytare.
-_FORBIDDEN_NAME_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Zl", "Zp"})
+# bidi-override \u202e), surrogat, privat bruk, omslutande märken samt radbrytare.
+_FORBIDDEN_NAME_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Me", "Zl", "Zp"})
+_COMBINING_MARK_CATEGORIES = frozenset({"Mn", "Mc"})
+MAX_COMBINING_MARKS = 4
 
 
 def current_puzzle_no(now: datetime.datetime | None = None) -> int:
@@ -78,8 +81,8 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
 
 
 def day_r_check() -> str:
-    """CHECK-villkoret för day_r, härlett ur MAX_DAY_R så att de aldrig glider isär."""
-    return f"CHECK (day_r BETWEEN {-MAX_DAY_R:g} AND {MAX_DAY_R:g})"
+    """CHECK-villkoret för day_r i SQL-schemat (rymmer även historiska för-cap-rader)."""
+    return f"CHECK (day_r BETWEEN {-DB_MAX_DAY_R:g} AND {DB_MAX_DAY_R:g})"
 
 
 def scores_ddl(table: str = "scores") -> str:
@@ -142,6 +145,7 @@ def init_db(db_path: Path | None = None) -> None:
             "CREATE INDEX IF NOT EXISTS scores_player_idx ON scores(player_id, id DESC)"
         )
     clear_health_cache()
+    clear_leaderboard_cache()
 
 
 def database_healthy(db_path: Path | None = None) -> bool:
@@ -193,7 +197,8 @@ def database(db_path: Path | None = None):
     db = connect(db_path)
     try:
         yield db
-        db.commit()
+        if db.in_transaction:
+            db.commit()
     finally:
         db.close()
 
@@ -251,16 +256,20 @@ def public_rows(rows, me_id: str | None) -> list[dict]:
     return result
 
 
-def clean_score(payload: object) -> tuple[int, str, str, float]:
+def clean_score(
+    payload: object, *, max_backdate_days: int | None = MAX_BACKDATE_DAYS
+) -> tuple[int, str, str, float]:
     if not isinstance(payload, dict):
         raise ValueError("JSON-objekt krävs")
 
     day = payload.get("day")
     if isinstance(day, bool) or not isinstance(day, int):
         raise ValueError("Ogiltig dag")
-    # Serverns Stockholm-klocka är auktoritativ. Klientens klocka ska inte kunna
-    # boka en rad på morgondagens leaderboard i förväg.
-    if not 1 <= day <= current_puzzle_no():
+    # Serverns Stockholm-klocka är auktoritativ. Klientens klocka ska varken
+    # kunna boka morgondagens leaderboard i förväg eller bakåtdatera gamla dagar.
+    today = current_puzzle_no()
+    min_day = 1 if max_backdate_days is None else max(1, today - max_backdate_days)
+    if not min_day <= day <= today:
         raise ValueError("Ogiltig dag")
 
     try:
@@ -271,11 +280,23 @@ def clean_score(payload: object) -> tuple[int, str, str, float]:
     name = payload.get("name")
     if not isinstance(name, str):
         raise ValueError("Ogiltigt namn")
-    name = " ".join(name.strip().split())
+    name = unicodedata.normalize("NFC", " ".join(name.strip().split()))
     if not 1 <= len(name) <= 20:
         raise ValueError("Namnet måste vara 1–20 tecken")
-    if any(unicodedata.category(char) in _FORBIDDEN_NAME_CATEGORIES for char in name):
-        raise ValueError("Namnet innehåller ogiltiga tecken")
+    combining_total = 0
+    prev_combining = False
+    for index, char in enumerate(name):
+        category = unicodedata.category(char)
+        if category in _FORBIDDEN_NAME_CATEGORIES:
+            raise ValueError("Namnet innehåller ogiltiga tecken")
+        if category in _COMBINING_MARK_CATEGORIES:
+            # Stoppa Zalgo-stapling men tillåt enstaka diakrit/variationsväljare (t.ex. emoji).
+            combining_total += 1
+            if index == 0 or prev_combining or combining_total > MAX_COMBINING_MARKS:
+                raise ValueError("Namnet innehåller ogiltiga tecken")
+            prev_combining = True
+        else:
+            prev_combining = False
 
     day_r = payload.get("day_r")
     if isinstance(day_r, bool) or not isinstance(day_r, (int, float)):
@@ -287,80 +308,129 @@ def clean_score(payload: object) -> tuple[int, str, str, float]:
     if not -MAX_DAY_R <= day_r <= MAX_DAY_R:
         raise ValueError("Ogiltig poäng")
     day_r = round(float(day_r), 2)
+    if day_r == 0:
+        day_r = 0.0
 
     return day, player_id, name, day_r
 
 
-def insert_score(payload: object, db_path: Path | None = None) -> None:
-    score = clean_score(payload)
+def insert_score(
+    payload: object,
+    db_path: Path | None = None,
+    *,
+    max_backdate_days: int | None = MAX_BACKDATE_DAYS,
+) -> None:
+    score = clean_score(payload, max_backdate_days=max_backdate_days)
     with database(db_path) as db:
         db.execute(
             "INSERT INTO scores(day, player_id, name, day_r) VALUES (?, ?, ?, ?)",
             score,
         )
+    clear_leaderboard_cache()
 
 
-def _split_ranked(rows, limit: int, me_id: str | None) -> dict:
-    total_players = rows[0]["total_players"] if rows else 0
+_lb_cache_lock = threading.Lock()
+# Nyckel: (db_path, kind, scope_key) -> (created_monotonic, db_fingerprint, snapshot)
+_lb_cache: dict[tuple[Path, str, object], tuple[float, tuple[int, int, int, int], list[dict]]] = {}
+
+
+def clear_leaderboard_cache() -> None:
+    with _lb_cache_lock:
+        _lb_cache.clear()
+
+
+def _db_fingerprint(path: Path) -> tuple[int, int, int, int]:
+    """Billig filstämpel för huvudfil + WAL så cachen aldrig visar inaktuell data."""
+    try:
+        st = os.stat(path)
+        main_sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        main_sig = (0, 0)
+    wal_path = Path(f"{path}-wal")
+    try:
+        wst = os.stat(wal_path)
+        wal_sig = (wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        wal_sig = (0, 0)
+    return (*main_sig, *wal_sig)
+
+
+def _cached_snapshot(
+    db_path: Path | None,
+    kind: str,
+    scope_key: object,
+    loader,
+) -> list[dict]:
+    path = _db_path(db_path)
+    key = (path, kind, scope_key)
+    fp = _db_fingerprint(path)
+    now = time.monotonic()
+    with _lb_cache_lock:
+        entry = _lb_cache.get(key)
+        if (
+            entry is not None
+            and now - entry[0] < LEADERBOARD_CACHE_TTL
+            and entry[1] == fp
+        ):
+            return entry[2]
+    snapshot = loader()
+    fp_after = _db_fingerprint(path)
+    with _lb_cache_lock:
+        if len(_lb_cache) >= LEADERBOARD_CACHE_MAX_KEYS and key not in _lb_cache:
+            oldest = min(_lb_cache, key=lambda k: _lb_cache[k][0])
+            del _lb_cache[oldest]
+        _lb_cache[key] = (time.monotonic(), fp_after, snapshot)
+    return snapshot
+
+
+def _project_ranked(snapshot: list[dict], limit: int, me_id: str | None) -> dict:
+    total_players = len(snapshot)
     top_rows = []
     me_row = None
-    for row in rows:
-        item = dict(row)
-        player_id = item.pop("player_id")
-        item.pop("total_players", None)
-        item["me"] = me_id is not None and player_id == me_id
-        if item["rank"] <= limit:
-            top_rows.append(item)
-        if item["me"]:
-            me_row = item
+    for idx, row in enumerate(snapshot):
+        is_me = me_id is not None and row["player_id"] == me_id
+        if idx < limit or is_me:
+            item = {k: v for k, v in row.items() if k != "player_id"}
+            item["me"] = is_me
+            if idx < limit:
+                top_rows.append(item)
+            if is_me:
+                me_row = item
     return {"rows": top_rows, "total_players": total_players, "me": me_row}
+
+
+def _load_today_snapshot(day: int, db_path: Path | None = None) -> list[dict]:
+    with database(db_path) as db:
+        rows = db.execute(
+            """
+            SELECT
+                RANK() OVER (ORDER BY day_r DESC) AS rank,
+                player_id,
+                name,
+                day_r
+            FROM scores
+            WHERE day = ?
+            ORDER BY day_r DESC, created_at ASC, id ASC
+            """,
+            (day,),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def today_leaderboard_with_rank(
     day: int, limit: int, db_path: Path | None = None, me_id: str | None = None
 ) -> dict:
-    with database(db_path) as db:
-        rows = db.execute(
-            """
-            WITH ranked AS (
-                SELECT
-                    ROW_NUMBER() OVER (ORDER BY day_r DESC, created_at ASC, id ASC) AS rank,
-                    player_id,
-                    name,
-                    day_r
-                FROM scores
-                WHERE day = ?
-            )
-            SELECT
-                rank,
-                player_id,
-                name,
-                day_r,
-                (SELECT COUNT(*) FROM ranked) AS total_players
-            FROM ranked
-            WHERE rank <= ? OR (? IS NOT NULL AND player_id = ?)
-            ORDER BY rank ASC
-            """,
-            (day, limit, me_id, me_id),
-        ).fetchall()
-    return _split_ranked(rows, limit, me_id)
+    snapshot = _cached_snapshot(
+        db_path, "today", day, lambda: _load_today_snapshot(day, db_path)
+    )
+    return _project_ranked(snapshot, limit, me_id)
 
 
 def today_leaderboard(
     day: int, limit: int, db_path: Path | None = None, me_id: str | None = None
 ) -> list[dict]:
-    with database(db_path) as db:
-        rows = db.execute(
-            """
-            SELECT player_id, name, day_r
-            FROM scores
-            WHERE day = ?
-            ORDER BY day_r DESC, created_at ASC, id ASC
-            LIMIT ?
-            """,
-            (day, limit),
-        ).fetchall()
-    return public_rows(rows, me_id)
+    data = today_leaderboard_with_rank(day, limit, db_path, me_id)
+    return [{k: v for k, v in row.items() if k != "rank"} for row in data["rows"]]
 
 
 # Båda listorna räknar på samma rullande fönster: en enskild lyckoträff ska
@@ -373,10 +443,55 @@ LEADERBOARD_WINDOW_DAYS = 30
 # enda bra dag — det är ju precis den snedfördelningen listan finns för.
 MIN_DAYS_FOR_AVERAGE = 3
 
-_LEADERBOARD_ORDER = {
-    "total": "total_r DESC, days DESC, player_id ASC",
-    "average": "avg_r DESC, days DESC, player_id ASC",
+_LEADERBOARD_RANK_ORDER = {
+    "total": "total_r DESC, days DESC",
+    "average": "avg_r DESC, days DESC",
 }
+_LEADERBOARD_POS_ORDER = {
+    "total": "total_r DESC, days DESC, name COLLATE NOCASE ASC, player_id ASC",
+    "average": "avg_r DESC, days DESC, name COLLATE NOCASE ASC, player_id ASC",
+}
+
+
+def _load_window_snapshot(
+    since: int, order: str, db_path: Path | None = None
+) -> list[dict]:
+    having = "HAVING days >= ?" if order == "average" else ""
+    params: tuple = (since, MIN_DAYS_FOR_AVERAGE) if order == "average" else (since,)
+    with database(db_path) as db:
+        rows = db.execute(
+            f"""
+            WITH aggregated AS (
+                SELECT
+                    scores.player_id,
+                    (
+                        SELECT latest.name
+                        FROM scores AS latest
+                        WHERE latest.player_id = scores.player_id
+                        ORDER BY latest.id DESC
+                        LIMIT 1
+                    ) AS name,
+                    ROUND(SUM(scores.day_r), 2) AS total_r,
+                    ROUND(AVG(scores.day_r), 2) AS avg_r,
+                    COUNT(*) AS days
+                FROM scores
+                WHERE scores.day > ?
+                GROUP BY scores.player_id
+                {having}
+            )
+            SELECT
+                RANK() OVER (ORDER BY {_LEADERBOARD_RANK_ORDER[order]}) AS rank,
+                player_id,
+                name,
+                total_r,
+                avg_r,
+                days
+            FROM aggregated
+            ORDER BY {_LEADERBOARD_POS_ORDER[order]}
+            """,
+            params,
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def window_leaderboard_with_rank(
@@ -388,64 +503,25 @@ def window_leaderboard_with_rank(
     """Ställning över de senaste LEADERBOARD_WINDOW_DAYS dagarna inklusive egen placering.
 
     order väljs ur en whitelist — värdet går rakt in i SQL:en och får aldrig
-    komma från en query-parameter utan att passera _LEADERBOARD_ORDER.
+    komma från en query-parameter utan att passera _LEADERBOARD_RANK_ORDER.
     """
-    if order not in _LEADERBOARD_ORDER:
+    if order not in _LEADERBOARD_RANK_ORDER:
         raise ValueError(f"Ogiltig sortering: {order}")
     since = current_puzzle_no() - LEADERBOARD_WINDOW_DAYS
-    having = "HAVING days >= ?" if order == "average" else ""
-    params: tuple = (
-        (since, MIN_DAYS_FOR_AVERAGE, limit, me_id, me_id)
-        if order == "average"
-        else (since, limit, me_id, me_id)
+    snapshot = _cached_snapshot(
+        db_path, order, since, lambda: _load_window_snapshot(since, order, db_path)
     )
-
-    with database(db_path) as db:
-        rows = db.execute(
-            f"""
-            WITH aggregated AS (
-                SELECT
-                    scores.player_id,
-                    (
-                        SELECT latest.name
-                        FROM scores AS latest
-                        WHERE latest.player_id = scores.player_id
-                        ORDER BY latest.created_at DESC, latest.id DESC
-                        LIMIT 1
-                    ) AS name,
-                    ROUND(SUM(scores.day_r), 2) AS total_r,
-                    ROUND(AVG(scores.day_r), 2) AS avg_r,
-                    COUNT(*) AS days
-                FROM scores
-                WHERE scores.day > ?
-                GROUP BY scores.player_id
-                {having}
-            ),
-            ranked AS (
-                SELECT
-                    ROW_NUMBER() OVER (ORDER BY {_LEADERBOARD_ORDER[order]}) AS rank,
-                    player_id,
-                    name,
-                    total_r,
-                    avg_r,
-                    days
-                FROM aggregated
-            )
-            SELECT
-                rank,
-                player_id,
-                name,
-                total_r,
-                avg_r,
-                days,
-                (SELECT COUNT(*) FROM ranked) AS total_players
-            FROM ranked
-            WHERE rank <= ? OR (? IS NOT NULL AND player_id = ?)
-            ORDER BY rank ASC
-            """,
-            params,
-        ).fetchall()
-    return _split_ranked(rows, limit, me_id)
+    result = _project_ranked(snapshot, limit, me_id)
+    if order == "average":
+        result["min_days"] = MIN_DAYS_FOR_AVERAGE
+        if me_id is not None and result["me"] is None:
+            with database(db_path) as db:
+                my_days = db.execute(
+                    "SELECT COUNT(*) FROM scores WHERE player_id = ? AND day > ?",
+                    (me_id, since),
+                ).fetchone()[0]
+            result["my_days"] = int(my_days)
+    return result
 
 
 def window_leaderboard(
@@ -496,8 +572,8 @@ class RateLimiter:
                 del self.hits[other]
         self._last_sweep = now
 
-    def check(self, key: str) -> bool:
-        """True om anropet ryms inom kvoten (och räknas då in)."""
+    def check_with_retry(self, key: str) -> tuple[bool, int]:
+        """(True, 0) inom kvoten, annars (False, sekunder till nästa försök)."""
         now = time.monotonic()
         with self.lock:
             if now - self._last_sweep >= 60.0 or len(self.hits) >= self.max_keys:
@@ -508,10 +584,16 @@ class RateLimiter:
             recent = [t for t in self.hits.get(key, ()) if now - t < self.window]
             if len(recent) >= self.limit:
                 self.hits[key] = recent
-                return False
+                retry_after = max(1, math.ceil(self.window - (now - recent[0])))
+                return False, retry_after
             recent.append(now)
             self.hits[key] = recent
-            return True
+            return True, 0
+
+    def check(self, key: str) -> bool:
+        """True om anropet ryms inom kvoten (och räknas då in)."""
+        allowed, _ = self.check_with_retry(key)
+        return allowed
 
 
 post_limiter = RateLimiter()
@@ -533,7 +615,14 @@ class ChartleHandler(BaseHTTPRequestHandler):
             self.headers.get("X-Real-IP"), self.client_address[0]
         )
 
-    def send_json(self, status: int, body: object, *, send_body: bool = True) -> None:
+    def send_json(
+        self,
+        status: int,
+        body: object,
+        *,
+        send_body: bool = True,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
         try:
             self.send_response(status)
@@ -541,6 +630,9 @@ class ChartleHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            if extra_headers:
+                for header_name, header_val in extra_headers.items():
+                    self.send_header(header_name, header_val)
             self.end_headers()
             if send_body:
                 self.wfile.write(data)
@@ -609,8 +701,13 @@ class ChartleHandler(BaseHTTPRequestHandler):
         if urlparse(self.path).path != "/api/scores":
             self.send_json(404, {"error": "Hittades inte"})
             return
-        if not post_limiter.check(self.client_ip()):
-            self.send_json(429, {"error": "För många inskick — försök senare"})
+        allowed, retry_after = post_limiter.check_with_retry(self.client_ip())
+        if not allowed:
+            self.send_json(
+                429,
+                {"error": "För många inskick — försök senare"},
+                extra_headers={"Retry-After": str(retry_after)},
+            )
             return
         try:
             raw_length = self.headers.get("Content-Length", "0")
@@ -650,8 +747,97 @@ class ChartleHandler(BaseHTTPRequestHandler):
             return
         self.send_json(201, {"status": "created"})
 
+    def _method_not_allowed(self) -> None:
+        self.send_json(
+            405,
+            {"error": "Metoden stöds inte"},
+            extra_headers={"Allow": "GET, HEAD, POST"},
+        )
+
+    def do_PUT(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        self._method_not_allowed()
+
+    def do_DELETE(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        self._method_not_allowed()
+
+    def do_PATCH(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        self._method_not_allowed()
+
+    def do_OPTIONS(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        self._method_not_allowed()
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        # Docker healthcheck pollar /api/health var 30:e sekund (~2 880 rader/dygn).
+        # Tysta normala 200-svar men logga alltid fel (t.ex. 503).
+        if urlparse(self.path).path == "/api/health" and str(code) == "200":
+            return
+        super().log_request(code, size)
+
     def log_message(self, fmt: str, *args: object) -> None:
         print(f"{self.address_string()} - {fmt % args}", flush=True)
+
+
+_OVERLOAD_BODY = json.dumps(
+    {"error": "Servern är tillfälligt full"}, ensure_ascii=False, separators=(",", ":")
+).encode("utf-8")
+_OVERLOAD_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Content-Type: application/json; charset=utf-8\r\n"
+    b"Cache-Control: no-store\r\n"
+    b"Retry-After: 5\r\n"
+    b"Connection: close\r\n"
+    + f"Content-Length: {len(_OVERLOAD_BODY)}\r\n\r\n".encode("ascii")
+    + _OVERLOAD_BODY
+)
+
+
+class BoundedThreadingHTTPServer(HTTPServer):
+    """HTTP-server med begränsad trådpool OCH ködjup så trafiktoppar inte fyller minnet."""
+
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_class: type[BaseHTTPRequestHandler],
+        max_workers: int = MAX_WORKERS,
+        max_pending: int = MAX_PENDING_REQUESTS,
+    ) -> None:
+        self.executor = ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="chartle-http"
+        )
+        self._pending = threading.BoundedSemaphore(max(max_workers, max_pending))
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._pending.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                request.sendall(_OVERLOAD_RESPONSE)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            self.executor.submit(self._process_request_thread, request, client_address)
+        except RuntimeError:
+            self._pending.release()
+            self.shutdown_request(request)
+
+    def _process_request_thread(self, request, client_address) -> None:
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+            self._pending.release()
+
+    def server_close(self) -> None:
+        super().server_close()
+        self.executor.shutdown(wait=True)
 
 
 def positive_int(query: dict[str, list[str]], key: str) -> int:
@@ -672,9 +858,7 @@ def row_limit(query: dict[str, list[str]]) -> int:
 
 def main() -> None:
     init_db()
-    server = ThreadingHTTPServer(("0.0.0.0", 8080), ChartleHandler)
-    # Vänta in pågående förfrågningar vid stopp så inga skrivningar klipps mitt i.
-    server.daemon_threads = False
+    server = BoundedThreadingHTTPServer(("0.0.0.0", 8080), ChartleHandler)
 
     def request_shutdown(_signum: int, _frame: object) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -682,7 +866,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)
 
-    print("Chartle API lyssnar på port 8080", flush=True)
+    print(f"Chartle API lyssnar på port 8080 (max {MAX_WORKERS} arbetare)", flush=True)
     try:
         server.serve_forever()
     finally:

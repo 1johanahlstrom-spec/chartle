@@ -46,6 +46,40 @@ test("epokdagen är dagindex 0 och Chartle #1", () => {
   assert.strictEqual(game.stockholmDayIndex(new Date("2026-07-05T10:00:00Z")), 0);
 });
 
+test("msUntilStockholmMidnight stämmer vid normaltid, sommartid och 23h/25h-omställning", () => {
+  // Normal sommartidsdag (UTC+2): 21:00:00Z = 23:00:00 i Stockholm → 1h kvar.
+  assert.strictEqual(
+    game.msUntilStockholmMidnight(new Date("2026-07-22T21:00:00.000Z")),
+    3600_000,
+  );
+  // Vårdagjämningens sommartidsomställning 2026-03-29 (23h-dygn):
+  // 00:00:00Z = 01:00:00 CET; midnatt inträffar 22:00:00Z (22h senare, inte 23h).
+  assert.strictEqual(
+    game.msUntilStockholmMidnight(new Date("2026-03-29T00:00:00.000Z")),
+    22 * 3600_000,
+  );
+  // Höstens omställning 2026-10-25 (25h-dygn):
+  // 2026-10-24T23:00:00Z = 01:00:00 CEST; midnatt inträffar 2026-10-25T23:00:00Z (24h senare).
+  assert.strictEqual(
+    game.msUntilStockholmMidnight(new Date("2026-10-24T23:00:00.000Z")),
+    24 * 3600_000,
+  );
+});
+
+test("practicePool hoppar över dagens och kommande 30 dagars pussel", () => {
+  const pool = game.practicePool(10, 500, 30);
+  const set = new Set(pool);
+  // Dagens (dag 10) och kommande 30 dagar (dag 11..40) får inte finnas i poolen.
+  for (let d = 10; d <= 40; d++) {
+    for (let r = 0; r < ROUNDS; r++) {
+      assert.strictEqual(set.has(game.puzzleFileIndex(d * ROUNDS + r)), false, `dag ${d} runda ${r}`);
+    }
+  }
+  assert.strictEqual(set.has(500), false);
+  // Gårdagens pussel (dag 9) är tillåtet.
+  assert.strictEqual(set.has(game.puzzleFileIndex(9 * ROUNDS)), true);
+});
+
 // --- 2. Pusselordningen --------------------------------------------------------
 test("ett år täcker varje pussel exakt en gång, utan hopp eller dubletter", () => {
   const seen = [];
@@ -267,6 +301,82 @@ test("riktningsstatistiken räknar träffar och snitt per val", () => {
   assert.strictEqual(summary.choices.short.n, 1);    // -1, ingen träff
   assert.strictEqual(summary.choices.short.winPct, 0);
   assert.strictEqual(summary.choices.pass.n, 2);
+});
+
+test("stopp-, vinst/förlust- och kategoristatistik räknas korrekt", () => {
+  const stats = game.emptyStats();
+  game.recordDay(stats, [
+    { choice: "long", stopPct: 2, r: 4, stopped: false, category: "momentum" },
+    { choice: "long", stopPct: 2, r: -1, stopped: true, category: "momentum" },
+    { choice: "short", stopPct: 5, r: 2, stopped: false, category: "parabolic" },
+    { choice: "short", stopPct: 8, r: -1, stopped: true, category: "classic" },
+    { choice: "pass", stopPct: 5, r: 0, stopped: false, category: "boring" },
+  ], 1);
+  const summary = game.statsSummary(stats);
+  assert.deepStrictEqual(summary.stops["2"], { n: 2, winPct: 50, stoppedPct: 50, avgR: 1.5 });
+  assert.deepStrictEqual(summary.stops["5"], { n: 1, winPct: 100, stoppedPct: 0, avgR: 2 });
+  assert.deepStrictEqual(summary.stops["8"], { n: 1, winPct: 0, stoppedPct: 100, avgR: -1 });
+  assert.strictEqual(summary.wins, 2);
+  assert.strictEqual(summary.losses, 2);
+  assert.strictEqual(summary.avgWinR, 3);
+  assert.strictEqual(summary.avgLossR, -1);
+  assert.strictEqual(summary.profitFactor, 3);
+  assert.deepStrictEqual(summary.categories.momentum, { n: 2, winPct: 50, avgR: 1.5 });
+  assert.deepStrictEqual(summary.categories.parabolic, { n: 1, winPct: 100, avgR: 2 });
+  assert.strictEqual(summary.categories.boring, undefined);
+});
+
+test("äldre v4-sparning utan stops, winLoss, categories och inställningar uppgraderas", () => {
+  const legacyStats = game.emptyStats();
+  legacyStats.days = 10;
+  legacyStats.positiveDays = 7;
+  legacyStats.sumR = 12;
+  legacyStats.bestDay = 4;
+  legacyStats.maxStreak = 5;
+  delete legacyStats.stops;
+  delete legacyStats.winLoss;
+  delete legacyStats.categories;
+  const cleaned = game.sanitizeStoredState({
+    v: 4,
+    totalR: 12,
+    streak: 2,
+    colorblind: "ja",
+    logScale: 1,
+    days: {
+      1: {
+        submitted: "ja",
+        rounds: [
+          { choice: "long", stopPct: 5, r: 2, stopped: false, category: "momentum" },
+          { choice: "short", stopPct: 2, r: -1, stopped: true, category: "classic" },
+          { choice: "pass", stopPct: -5, r: 0, stopped: "nej" },
+          { choice: "pass", stopPct: 5, r: 0, stopped: false },
+          { choice: "pass", stopPct: 5, r: 0, stopped: false },
+        ],
+      },
+    },
+    stats: legacyStats,
+  });
+  assert.strictEqual(cleaned.stats.days, 10);
+  assert.strictEqual(cleaned.stats.stops["5"].n, 1);
+  assert.strictEqual(cleaned.stats.stops["2"].stopped, 1);
+  assert.strictEqual(cleaned.stats.winLoss.wins, 1);
+  assert.strictEqual(cleaned.stats.winLoss.losses, 1);
+  assert.strictEqual(cleaned.stats.categories.momentum.n, 1);
+  assert.strictEqual(cleaned.colorblind, undefined);
+  assert.strictEqual(cleaned.logScale, undefined);
+  assert.strictEqual(cleaned.days[1].submitted, undefined);
+  assert.strictEqual(cleaned.days[1].rounds[2].stopPct, undefined);
+  assert.strictEqual(cleaned.days[1].rounds[2].stopped, undefined);
+});
+
+test("sanitizeStoredState kastar inkonsekvent eller negativ statistik", () => {
+  const badDays = { ...game.emptyStats(), days: -1 };
+  assert.strictEqual(game.sanitizeStoredState({ stats: badDays }).stats, undefined);
+  const badPos = { ...game.emptyStats(), days: 2, positiveDays: 5 };
+  assert.strictEqual(game.sanitizeStoredState({ stats: badPos }).stats, undefined);
+  const badWins = game.emptyStats();
+  badWins.choices.long = { n: 2, wins: 4, sumR: 1 };
+  assert.strictEqual(game.sanitizeStoredState({ stats: badWins }).stats, undefined);
 });
 
 test("statsSummary ger nollor och inga NaN utan spelade dagar", () => {

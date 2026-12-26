@@ -167,19 +167,28 @@ async function loadingAndPractice(browser) {
     await pending.continue();
     await ready(page);
     assert.deepEqual((await savedState(page)).days, {});
-    await Promise.all([page.waitForNavigation(), page.click("#btn-try")]);
+    await page.click("#btn-try");
+    await page.waitForFunction(() => new URLSearchParams(location.search).has("p"));
     await ready(page);
     const first = page.url();
     const today = game.stockholmDayIndex() * game.ROUNDS;
     assert.ok(!Array.from({ length: game.ROUNDS }, (_, i) => game.puzzleFileIndex(today + i))
       .includes(Number(new URL(first).searchParams.get("p"))));
+    await page.click('[data-stop="2"]');
     await play(page, ["long"]);
     assert.match(await page.$eval("#result-exit", el => el.textContent), /dag \d+/i);
     assert.ok(await page.$eval("#chart", chart => !!chart.querySelector("[data-exit]")));
-    await Promise.all([page.waitForNavigation(), page.click("#btn-next")]);
+    await page.click("#btn-next");
+    await page.waitForFunction(prev => location.href !== prev, {}, first);
     await ready(page);
     assert.notEqual(page.url(), first);
+    // SPA-växling mellan övningsdiagram behåller valt stopp.
+    assert.equal(await page.$eval(".stop-btn.selected", b => b.dataset.stop), "2");
     assert.deepEqual((await savedState(page)).days, {});
+    // Webbläsarens bakåtknapp tar tillbaka till föregående övningsdiagram.
+    await page.goBack();
+    await page.waitForFunction(prev => location.href === prev, {}, first);
+    await ready(page);
     await start(page, "?p=1246");
     await page.click('[data-stop="2"]');
     await play(page, ["long"]);

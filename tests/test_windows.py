@@ -7,7 +7,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pipeline.build_puzzles import has_unadjusted_split, score_candidate, valid_ohlcv
+from pipeline.build_puzzles import (
+    DAY_MAX_SAME_LABEL,
+    analyze_bank,
+    has_unadjusted_split,
+    schedule_days,
+    score_candidate,
+    valid_ohlcv,
+)
 from pipeline.puzzle_windows import published_windows, verify_export
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,10 +77,64 @@ class WindowTest(unittest.TestCase):
         self.assertTrue(has_unadjusted_split([100, 102, 51, 52]))     # 2:1-split
         self.assertTrue(has_unadjusted_split([100, 33.4, 34]))        # 3:1-split
 
-    def test_candidate_scoring_caps_tail_returns(self):
-        normal_lbl, normal_q = score_candidate(0.20, 0.10, 0.8, 0.01)
-        squeeze_lbl, squeeze_q = score_candidate(2.50, 0.10, 0.8, 0.01)
+    def test_candidate_scoring_is_forward_blind_with_no_dead_zone(self):
+        normal_lbl, normal_q = score_candidate(0.20, 0.10, 0.8, 0.02)
+        small_up_lbl, small_up_q = score_candidate(0.03, 0.10, 0.8, 0.02)
+        small_dn_lbl, small_dn_q = score_candidate(-0.03, 0.10, 0.8, 0.02)
+        squeeze_lbl, squeeze_q = score_candidate(2.50, 0.10, 0.8, 0.02)
+        short_lbl, short_q = score_candidate(-0.20, 0.10, 0.8, 0.02)
+        neutral_lbl, neutral_q = score_candidate(0.01, 0.10, 0.8, 0.02)
         self.assertEqual(normal_lbl, "long")
+        self.assertEqual(small_up_lbl, "long")
+        self.assertEqual(small_dn_lbl, "short")
         self.assertEqual(squeeze_lbl, "long")
-        self.assertAlmostEqual(normal_q, squeeze_q)
-        self.assertIsNone(score_candidate(0.03, 0.0, 0.5, 0.01))
+        self.assertEqual(short_lbl, "short")
+        self.assertEqual(neutral_lbl, "neutral")
+        # Samma synliga chart ska ge exakt samma kvalitetspoäng oavsett utfall.
+        for q in (small_up_q, small_dn_q, squeeze_q, short_q, neutral_q):
+            self.assertAlmostEqual(normal_q, q)
+        # Upp- och nedtrender med samma magnitud ska poängsättas symmetriskt.
+        _, up_q = score_candidate(0.10, 0.20, 0.8, 0.02)
+        _, down_q = score_candidate(0.10, -0.20, 0.2, 0.02)
+        self.assertAlmostEqual(up_q, down_q)
+
+    def test_schedule_days_avoids_duplicate_tickers_adjacent_repeats_and_homogeneous_days(self):
+        tickers = [f"T{i:02d}" for i in range(40)]
+        labels = ["long"] * 170 + ["short"] * 150 + ["neutral"] * 180  # 500 = 100 dagar
+        chosen = [
+            {"ticker": tickers[i % len(tickers)], "label": labels[i], "i": i}
+            for i in range(len(labels))
+        ]
+        ordered = schedule_days(chosen, rounds_per_day=5, seed=42)
+        self.assertEqual(len(ordered), len(chosen))
+        self.assertEqual(ordered, schedule_days(chosen, rounds_per_day=5, seed=42))
+        prev_tickers = set()
+        adjacent_overlaps = 0
+        for day_start in range(0, len(ordered), 5):
+            day = ordered[day_start:day_start + 5]
+            day_tickers = {c["ticker"] for c in day}
+            self.assertEqual(len(day_tickers), 5)
+            if prev_tickers & day_tickers:
+                adjacent_overlaps += 1
+            prev_tickers = day_tickers
+            counts = {}
+            for c in day:
+                counts[c["label"]] = counts.get(c["label"], 0) + 1
+            self.assertLessEqual(max(counts.values()), DAY_MAX_SAME_LABEL)
+        self.assertEqual(adjacent_overlaps, 0)
+
+    def test_stats_cli_reports_ev_and_bias_diagnostics(self):
+        puzzle_dir = ROOT / "docs" / "puzzles"
+        if not puzzle_dir.is_dir():
+            self.skipTest("docs/puzzles saknas")
+        stats = analyze_bank(puzzle_dir)
+        self.assertEqual(stats["count"], 1825)
+        self.assertEqual(stats["days"], 365)
+        self.assertIn("long_5", stats["blind_ev"])
+        self.assertIn("neutral", stats["tells"])
+        out = subprocess.check_output(
+            [sys.executable, str(ROOT / "pipeline/build_puzzles.py"), "--stats", str(puzzle_dir)],
+            text=True,
+        )
+        self.assertIn("Blinda strategier", out)
+        self.assertIn("bias-kontroll", out)

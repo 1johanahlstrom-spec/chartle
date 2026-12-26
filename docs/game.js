@@ -7,6 +7,7 @@
   const EPOCH_DAYS = Math.floor(Date.UTC(2026, 6, 5) / 86400000);  // 2026-07-05 = Chartle #1
   const ROUNDS = 5;
   const ENTRY = 100;                                // normaliserat: sista synliga close = 100
+  const STOP_LEVELS = Object.freeze([2, 5, 8]);
 
   // Pusselsetets version för den första serien. Den ingår i varje pussel-URL
   // (?v=N) eftersom Caddy och service workern cachas hårt/evigt. Ändras en
@@ -55,6 +56,41 @@
     const get = (type) => Number(parts.find((p) => p.type === type).value);
     const days = Math.floor(Date.UTC(get("year"), get("month") - 1, get("day")) / 86400000);
     return days - EPOCH_DAYS;
+  }
+
+  // Millisekunder kvar till nästa Stockholmsmidnatt (hanterar även 23h/25h
+  // sommartidsdygn genom att verifiera att stockholmDayIndex verkligen växlar).
+  function msUntilStockholmMidnight(at) {
+    const now = at || new Date();
+    const today = stockholmDayIndex(now);
+    const parts = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: "Europe/Stockholm",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+    }).formatToParts(now);
+    const get = (type) => Number(parts.find((p) => p.type === type).value);
+    const elapsedMs = (get("hour") * 3600 + get("minute") * 60 + get("second")) * 1000 +
+      now.getMilliseconds();
+    let target = now.getTime() + (86400000 - elapsedMs);
+    if (stockholmDayIndex(new Date(target - 3600000)) > today) target -= 3600000;
+    else if (stockholmDayIndex(new Date(target)) === today) target += 3600000;
+    return Math.max(0, target - now.getTime());
+  }
+
+  // Kandidatpussel för övningsläget: hoppa över dagens OCH kommande dagars
+  // pussel så att träning inte avslöjar morgondagens eller veckans Chartle.
+  function practicePool(dayIndex, excludeIndex = null, skipFutureDays = 30, total = TOTAL_PUZZLES) {
+    const skip = new Set();
+    const daysToSkip = Math.max(1, Math.min(skipFutureDays + 1, Math.floor(total / ROUNDS) - 1));
+    for (let d = 0; d < daysToSkip; d++) {
+      const base = (dayIndex + d) * ROUNDS;
+      for (let r = 0; r < ROUNDS; r++) skip.add(puzzleFileIndex(base + r, total));
+    }
+    if (Number.isInteger(excludeIndex)) skip.add(puzzleFileIndex(excludeIndex, total));
+    const pool = [];
+    for (let i = 0; i < total; i++) {
+      if (!skip.has(i)) pool.push(i);
+    }
+    return pool;
   }
 
   // Modulo som alltid landar i 0..total-1, även för negativa tal
@@ -181,6 +217,37 @@
   // Aggregeras EN gång per avslutad dag och lagras separat från state.days.
   // Det är hela poängen: pruneDays behåller bara de 30 senaste dagarna, så
   // statistik som räknas om ur state.days skulle krympa bakåt över tid.
+  function emptyStopStats() {
+    return {
+      2: { n: 0, wins: 0, stopped: 0, sumR: 0 },
+      5: { n: 0, wins: 0, stopped: 0, sumR: 0 },
+      8: { n: 0, wins: 0, stopped: 0, sumR: 0 },
+    };
+  }
+
+  function ensureStopStats(stats) {
+    if (!isObject(stats.stops)) stats.stops = emptyStopStats();
+    for (const level of STOP_LEVELS) {
+      const key = String(level);
+      if (!isObject(stats.stops[key])) stats.stops[key] = { n: 0, wins: 0, stopped: 0, sumR: 0 };
+    }
+    return stats.stops;
+  }
+
+  function emptyWinLoss() {
+    return { wins: 0, sumWinR: 0, losses: 0, sumLossR: 0 };
+  }
+
+  function ensureWinLoss(stats) {
+    if (!isObject(stats.winLoss)) stats.winLoss = emptyWinLoss();
+    return stats.winLoss;
+  }
+
+  function ensureCategories(stats) {
+    if (!isObject(stats.categories)) stats.categories = {};
+    return stats.categories;
+  }
+
   function emptyStats() {
     return {
       days: 0,            // avslutade dagar (alla ROUNDS rundor spelade)
@@ -193,6 +260,9 @@
         short: { n: 0, wins: 0, sumR: 0 },
         pass: { n: 0, wins: 0, sumR: 0 },
       },
+      stops: emptyStopStats(),
+      winLoss: emptyWinLoss(),
+      categories: {},
     };
   }
 
@@ -208,6 +278,9 @@
     if (total >= 0) stats.positiveDays += 1;
     if (stats.bestDay === null || total > stats.bestDay) stats.bestDay = total;
     stats.maxStreak = Math.max(stats.maxStreak, streak || 0);
+    const stops = ensureStopStats(stats);
+    const winLoss = ensureWinLoss(stats);
+    const categories = ensureCategories(stats);
 
     for (const round of rounds) {
       const choice = stats.choices[round.choice];
@@ -215,8 +288,90 @@
       choice.n += 1;
       choice.sumR = addR(choice.sumR, round.r);
       if (round.r > 0) choice.wins += 1;
+      if (round.choice !== "pass") {
+        if (round.r > 0) {
+          winLoss.wins += 1;
+          winLoss.sumWinR = addR(winLoss.sumWinR, round.r);
+        } else if (round.r < 0) {
+          winLoss.losses += 1;
+          winLoss.sumLossR = addR(winLoss.sumLossR, round.r);
+        }
+        const stopKey = String(round.stopPct);
+        const stop = stops[stopKey];
+        if (stop) {
+          stop.n += 1;
+          stop.sumR = addR(stop.sumR, round.r);
+          if (round.r > 0) stop.wins += 1;
+          if (round.stopped === true) stop.stopped += 1;
+        }
+        if (typeof round.category === "string" && round.category) {
+          const cat = categories[round.category] || { n: 0, wins: 0, sumR: 0 };
+          cat.n += 1;
+          cat.sumR = addR(cat.sumR, round.r);
+          if (round.r > 0) cat.wins += 1;
+          categories[round.category] = cat;
+        }
+      }
     }
     return stats;
+  }
+
+  function winLossFromDays(days, roundsPerDay) {
+    const wl = emptyWinLoss();
+    const keys = Object.keys(days || {}).map(Number).sort((a, b) => a - b);
+    for (const key of keys) {
+      const day = days[key];
+      if (!day || !Array.isArray(day.rounds) || day.rounds.length < roundsPerDay) continue;
+      for (const round of day.rounds) {
+        if (round.choice === "pass") continue;
+        if (round.r > 0) {
+          wl.wins += 1;
+          wl.sumWinR = addR(wl.sumWinR, round.r);
+        } else if (round.r < 0) {
+          wl.losses += 1;
+          wl.sumLossR = addR(wl.sumLossR, round.r);
+        }
+      }
+    }
+    return wl;
+  }
+
+  function categoriesFromDays(days, roundsPerDay) {
+    const categories = {};
+    const keys = Object.keys(days || {}).map(Number).sort((a, b) => a - b);
+    for (const key of keys) {
+      const day = days[key];
+      if (!day || !Array.isArray(day.rounds) || day.rounds.length < roundsPerDay) continue;
+      for (const round of day.rounds) {
+        if (round.choice === "pass") continue;
+        if (typeof round.category !== "string" || !round.category) continue;
+        const cat = categories[round.category] || { n: 0, wins: 0, sumR: 0 };
+        cat.n += 1;
+        cat.sumR = addR(cat.sumR, round.r);
+        if (round.r > 0) cat.wins += 1;
+        categories[round.category] = cat;
+      }
+    }
+    return categories;
+  }
+
+  function stopsFromDays(days, roundsPerDay) {
+    const stops = emptyStopStats();
+    const keys = Object.keys(days || {}).map(Number).sort((a, b) => a - b);
+    for (const key of keys) {
+      const day = days[key];
+      if (!day || !Array.isArray(day.rounds) || day.rounds.length < roundsPerDay) continue;
+      for (const round of day.rounds) {
+        if (round.choice === "pass") continue;
+        const stop = stops[String(round.stopPct)];
+        if (!stop) continue;
+        stop.n += 1;
+        stop.sumR = addR(stop.sumR, round.r);
+        if (round.r > 0) stop.wins += 1;
+        if (round.stopped === true) stop.stopped += 1;
+      }
+    }
+    return stops;
   }
 
   // Migrering v2 → v3: bygg upp statistiken ur de dagar som råkar finnas kvar.
@@ -275,6 +430,10 @@
   // 0 spelade dagar aldrig blir NaN i UI:t.
   function statsSummary(stats) {
     const pct = (part, whole) => (whole ? Math.round((part / whole) * 100) : 0);
+    const wl = isObject(stats.winLoss) ? stats.winLoss : emptyWinLoss();
+    const avgWinR = wl.wins ? wl.sumWinR / wl.wins : 0;
+    const avgLossR = wl.losses ? wl.sumLossR / wl.losses : 0;
+    const profitFactor = wl.sumLossR < 0 ? wl.sumWinR / Math.abs(wl.sumLossR) : null;
     const summary = {
       days: stats.days,
       positiveDays: stats.positiveDays,
@@ -282,13 +441,40 @@
       avgR: stats.days ? stats.sumR / stats.days : 0,
       bestDay: stats.bestDay,
       maxStreak: stats.maxStreak,
+      wins: wl.wins,
+      losses: wl.losses,
+      avgWinR,
+      avgLossR,
+      profitFactor,
       choices: {},
+      stops: {},
+      categories: {},
     };
     for (const [name, choice] of Object.entries(stats.choices)) {
       summary.choices[name] = {
         n: choice.n,
         winPct: pct(choice.wins, choice.n),
         avgR: choice.n ? choice.sumR / choice.n : 0,
+      };
+    }
+    const stops = isObject(stats.stops) ? stats.stops : emptyStopStats();
+    for (const level of STOP_LEVELS) {
+      const key = String(level);
+      const stop = isObject(stops[key]) ? stops[key] : { n: 0, wins: 0, stopped: 0, sumR: 0 };
+      summary.stops[key] = {
+        n: stop.n,
+        winPct: pct(stop.wins, stop.n),
+        stoppedPct: pct(stop.stopped, stop.n),
+        avgR: stop.n ? stop.sumR / stop.n : 0,
+      };
+    }
+    const cats = isObject(stats.categories) ? stats.categories : {};
+    for (const [name, cat] of Object.entries(cats)) {
+      if (!isObject(cat) || !cat.n) continue;
+      summary.categories[name] = {
+        n: cat.n,
+        winPct: pct(cat.wins, cat.n),
+        avgR: cat.sumR / cat.n,
       };
     }
     return summary;
@@ -312,6 +498,10 @@
 
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+  function isNonNegInt(value) {
+    return Number.isInteger(value) && value >= 0;
+  }
+
   // localStorage är extern indata. En avbruten äldre migrering, ett tillägg eller
   // manuell redigering ska inte kunna göra hela appen oanvändbar vid uppstart.
   function sanitizeStoredState(raw) {
@@ -319,16 +509,37 @@
     const state = { ...raw };
     if (!isObject(state.days)) state.days = {};
     else {
-      state.days = Object.fromEntries(Object.entries(state.days).filter(([key, day]) =>
-        /^[1-9]\d*$/.test(key) && isObject(day) && Array.isArray(day.rounds) &&
-        day.rounds.every((round) =>
+      const cleanDays = {};
+      for (const [key, day] of Object.entries(state.days)) {
+        if (!/^[1-9]\d*$/.test(key) || !isObject(day) || !Array.isArray(day.rounds)) continue;
+        if (!day.rounds.every((round) =>
           isObject(round) && ["long", "short", "pass"].includes(round.choice) &&
-          Number.isFinite(round.r))));
+          Number.isFinite(round.r))) continue;
+        const cleanRounds = day.rounds.map((round) => {
+          const item = { ...round };
+          if (item.stopPct !== undefined && (!Number.isFinite(item.stopPct) || item.stopPct <= 0)) {
+            delete item.stopPct;
+          }
+          if (item.stopped !== undefined && typeof item.stopped !== "boolean") {
+            delete item.stopped;
+          }
+          if (item.category !== undefined &&
+              !(typeof item.category === "string" && item.category.length > 0 && item.category.length <= 32)) {
+            delete item.category;
+          }
+          return item;
+        });
+        const cleanDay = { ...day, rounds: cleanRounds };
+        if (cleanDay.submitted !== undefined && typeof cleanDay.submitted !== "boolean") {
+          delete cleanDay.submitted;
+        }
+        cleanDays[key] = cleanDay;
+      }
+      state.days = cleanDays;
     }
     if (!Number.isFinite(state.totalR)) state.totalR = 0;
-    if (!Number.isInteger(state.streak) || state.streak < 0) state.streak = 0;
-    if (state.lastPlayedDay !== undefined &&
-        (!Number.isInteger(state.lastPlayedDay) || state.lastPlayedDay < 0))
+    if (!isNonNegInt(state.streak)) state.streak = 0;
+    if (state.lastPlayedDay !== undefined && !isNonNegInt(state.lastPlayedDay))
       delete state.lastPlayedDay;
     if (state.playerId !== undefined &&
         !(typeof state.playerId === "string" && UUID.test(state.playerId)))
@@ -341,22 +552,61 @@
       delete state.playerName;
 
     const validChoice = (choice) => isObject(choice) &&
-      [choice.n, choice.wins, choice.sumR].every(Number.isFinite);
+      isNonNegInt(choice.n) && isNonNegInt(choice.wins) && choice.wins <= choice.n &&
+      Number.isFinite(choice.sumR);
+    const validStop = (stop) => isObject(stop) &&
+      isNonNegInt(stop.n) && isNonNegInt(stop.wins) && isNonNegInt(stop.stopped) &&
+      stop.wins <= stop.n && stop.stopped <= stop.n && Number.isFinite(stop.sumR);
+    const validWinLoss = (wl) => isObject(wl) &&
+      isNonNegInt(wl.wins) && isNonNegInt(wl.losses) &&
+      Number.isFinite(wl.sumWinR) && wl.sumWinR >= 0 &&
+      Number.isFinite(wl.sumLossR) && wl.sumLossR <= 0;
     const validStats = isObject(state.stats) && isObject(state.stats.choices) &&
-      [state.stats.days, state.stats.positiveDays, state.stats.sumR, state.stats.maxStreak]
-        .every(Number.isFinite) &&
+      isNonNegInt(state.stats.days) && isNonNegInt(state.stats.positiveDays) &&
+      state.stats.positiveDays <= state.stats.days &&
+      Number.isFinite(state.stats.sumR) && isNonNegInt(state.stats.maxStreak) &&
       (state.stats.bestDay === null || Number.isFinite(state.stats.bestDay)) &&
       ["long", "short", "pass"].every((name) => validChoice(state.stats.choices[name]));
     if (state.stats !== undefined && !validStats) delete state.stats;
+    else if (validStats) {
+      const upgraded = { ...state.stats };
+      const hasValidStops = isObject(upgraded.stops) &&
+        STOP_LEVELS.every((level) => validStop(upgraded.stops[String(level)]));
+      if (!hasValidStops) {
+        // Äldre v4-sparning saknar stoppstatistik — fyll i från sparade dagar
+        // utan att kassera spelarens befintliga livstidsstatistik.
+        upgraded.stops = stopsFromDays(state.days, ROUNDS);
+      }
+      if (!validWinLoss(upgraded.winLoss)) {
+        upgraded.winLoss = winLossFromDays(state.days, ROUNDS);
+      }
+      if (!isObject(upgraded.categories)) {
+        upgraded.categories = categoriesFromDays(state.days, ROUNDS);
+      } else {
+        upgraded.categories = Object.fromEntries(
+          Object.entries(upgraded.categories).filter(([k, v]) =>
+            typeof k === "string" && k.length > 0 && k.length <= 32 && validChoice(v))
+        );
+      }
+      state.stats = upgraded;
+    }
+    if (state.colorblind !== undefined && typeof state.colorblind !== "boolean") {
+      delete state.colorblind;
+    }
+    if (state.logScale !== undefined && typeof state.logScale !== "boolean") {
+      delete state.logScale;
+    }
     return state;
   }
 
   const api = {
-    EPOCH_DAYS, ROUNDS, TOTAL_PUZZLES, DAYS_OF_CONTENT, ENTRY, MAX_R,
+    EPOCH_DAYS, ROUNDS, TOTAL_PUZZLES, DAYS_OF_CONTENT, ENTRY, MAX_R, STOP_LEVELS,
     PUZZLE_VERSION, PUZZLE_SERIES,
-    stockholmDayIndex, puzzleFileIndex, puzzleLocation, puzzleUrl, validatePuzzle,
+    stockholmDayIndex, msUntilStockholmMidnight, practicePool,
+    puzzleFileIndex, puzzleLocation, puzzleUrl, validatePuzzle,
     sma, priceBounds, computeR,
-    centsR, dayR, addR, emptyStats, recordDay, recordRound, repairZeroDays,
+    centsR, dayR, addR, emptyStats, emptyStopStats, emptyWinLoss,
+    recordDay, recordRound, repairZeroDays,
     statsFromDays, statsSummary, visibleStreak, sanitizeStoredState,
   };
 

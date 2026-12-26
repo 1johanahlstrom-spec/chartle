@@ -109,7 +109,7 @@ def main() -> None:
             sys.exit(
                 "AVBRYTER: det här ändrar redan publicerade pusselfiler.\n"
                 f"1. Bumpa PUZZLE_VERSION i docs/game.js (nu {version}).\n"
-                "2. Bumpa CACHE och ?v= i docs/service-worker.js + docs/index.html.\n"
+                "2. Bumpa SHELL_CACHE, APP_SHELL och ?v= i docs/service-worker.js + docs/index.html.\n"
                 "3. Kör om med CHARTLE_ALLOW_INPLACE_REPAIR=1.\n"
                 "Utan det fortsätter gamla webbläsare att använda den gamla filen."
             )

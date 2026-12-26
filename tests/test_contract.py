@@ -42,17 +42,29 @@ class CrossLanguageContractTest(unittest.TestCase):
         manifest = json.loads((docs / "manifest.webmanifest").read_text(encoding="utf-8"))
         self.assertEqual(manifest["display"], "standalone")
         self.assertTrue(manifest["icons"])
+        any_srcs = set()
+        maskable_srcs = set()
         for icon in manifest["icons"]:
             self.assertTrue((docs / icon["src"]).is_file())
             self.assertNotIn(" ", icon["purpose"], "separera any och maskable i manifestet")
+            if icon["purpose"] == "any":
+                any_srcs.add(icon["src"])
+            elif icon["purpose"] == "maskable":
+                maskable_srcs.add(icon["src"])
+        self.assertTrue(maskable_srcs, "maskable-ikoner saknas i manifestet")
+        self.assertTrue(any_srcs.isdisjoint(maskable_srcs), "maskable ska ha egna ikoner med marginal")
 
         html = (docs / "index.html").read_text(encoding="utf-8")
         self.assertIn('rel="manifest" href="manifest.webmanifest"', html)
-        self.assertTrue((docs / "service-worker.js").is_file())
+        worker = (docs / "service-worker.js").read_text(encoding="utf-8")
+        for src in maskable_srcs:
+            self.assertIn(f'"{src}"', worker)
 
-    def test_next_generation_disallows_overlapping_windows(self):
+    def test_next_generation_disallows_overlapping_windows_and_uses_blind_selection(self):
         source = (ROOT / "pipeline" / "build_puzzles.py").read_text(encoding="utf-8")
         self.assertRegex(source, r"MIN_GAP\s*=\s*WINDOW")
+        self.assertIn("MAX_PER_YEAR_TOTAL", source)
+        self.assertIn("--stats", source)
 
     def test_frontend_assets_and_service_worker_share_a_version(self):
         """?v= i index.html, APP_SHELL och SHELL_CACHE måste bumpas tillsammans.
@@ -90,6 +102,7 @@ class CrossLanguageContractTest(unittest.TestCase):
         caddy = (ROOT / "Caddyfile").read_text(encoding="utf-8")
         self.assertIn("trusted_proxies", caddy)
         self.assertIn("header_up X-Real-IP {client_ip}", caddy)
+        self.assertIn("max_size 16KB", caddy)
         self.assertIn("*.html", caddy)
         self.assertIn("/puzzles-v*/*", caddy)
         csp_match = re.search(r'Content-Security-Policy\s+"([^"]+)"', caddy)
@@ -116,13 +129,21 @@ class CrossLanguageContractTest(unittest.TestCase):
         self.assertIn("CACHE_PUZZLES", worker)
         self.assertIn("CACHE_PUZZLES", client)
 
-    def test_accessibility_state_is_present(self):
-        html = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
+    def test_accessibility_and_meta_are_present(self):
+        docs = ROOT / "docs"
+        html = (docs / "index.html").read_text(encoding="utf-8")
         self.assertIn("<main>", html)
         self.assertIn('aria-pressed="true"', html)
         self.assertIn('role="tablist"', html)
+        self.assertIn('role="tabpanel"', html)
         self.assertIn('for="lb-name"', html)
         self.assertIn('<form id="lb-submit-row"', html)
+        self.assertIn('id="help-panel"', html)
+        self.assertIn('id="btn-log-scale"', html)
+        self.assertIn('id="import-confirm"', html)
+        self.assertRegex(html, r'property="og:url"\s+content="https://[^"]+"')
+        self.assertRegex(html, r'property="og:image"\s+content="https://[^"]+/og-card\.png"')
+        self.assertTrue((docs / "og-card.png").is_file())
 
 
 if __name__ == "__main__":

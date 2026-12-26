@@ -9,11 +9,16 @@
   <meta property="og:locale" content="sv_SE">
   <meta property="og:title" content="Chartle — dagens chart-pussel">
   <meta property="og:description" content="Fem anonymiserade historiska börscharts varje dag. Välj Long, Short eller Avstå och jämför ditt resultat.">
+  <meta property="og:url" content="https://serverjohan.tail8248b9.ts.net:10000/">
+  <meta property="og:image" content="https://serverjohan.tail8248b9.ts.net:10000/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
   <title>Chartle — dagens chart-pussel</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icon-192.png">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="style.css?v=11">
+  <link rel="stylesheet" href="style.css?v=13">
 </head>
 <body>
   <header>
@@ -21,12 +26,16 @@
     <div id="header-stats">
       <span id="total-r" title="Totalpoäng">Σ 0R</span>
       <span id="streak" title="Streak">🔥 0</span>
-      <button id="btn-stats" type="button" title="Statistik" aria-label="Visa statistik" disabled>📊</button>
+      <button id="btn-stats" class="icon-btn" type="button" title="Statistik" aria-label="Visa statistik" disabled>📊</button>
+      <button id="btn-help" class="icon-btn" type="button" title="Så funkar Chartle" aria-label="Visa spelregler">?</button>
     </div>
   </header>
 
   <main>
-    <p id="tagline">Runda <span id="round-no">1</span> av 5 · Dagens poäng: <span id="day-r">0R</span></p>
+    <div id="status-bar">
+      <p id="tagline"><span id="round-label">Runda <span id="round-no">1</span> av 5</span><span id="round-done-label" class="hidden">Klart idag</span> <span id="round-progress" aria-hidden="true"></span>· Dagens poäng: <span id="day-r">0R</span></p>
+      <button id="btn-log-scale" class="chip-btn" type="button" aria-pressed="false" title="Växla logaritmisk prisskala (G)">Log</button>
+    </div>
 
     <p id="notice" class="hidden"></p>
     <p id="new-day" class="hidden" role="status">En ny speldag har börjat.
@@ -34,6 +43,7 @@
     <p id="save-notice" class="hidden" role="alert"></p>
     <p id="practice-banner" class="hidden">Övningsrunda. Välj Long för uppgång eller Short för nedgång.
       Stoppet anger din risk. Avstå ger 0 R. Bara dagens spel räknas i statistiken.
+      <span id="practice-session"></span>
       <a href="./">Tillbaka till dagens Chartle</a></p>
 
     <div class="chart-frame">
@@ -41,6 +51,8 @@
       <div id="chart-loading" role="status">Laddar diagram…</div>
       <div id="playback-hint" class="hidden" aria-hidden="true">Tryck för att hoppa över</div>
     </div>
+
+    <div id="review-caption" class="hidden" aria-live="polite"></div>
 
     <section id="controls" class="hidden">
       <div id="stop-row">
@@ -55,7 +67,7 @@
         <button id="btn-short" class="decision" type="button" disabled>📉 Short</button>
       </div>
       <p id="shortcuts">Tangenter: <kbd>L</kbd> long · <kbd>S</kbd> short · <kbd>A</kbd> avstå ·
-        <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> stop · <kbd>mellanslag</kbd> hoppa över · <kbd>Enter</kbd> vidare</p>
+        <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> stop · <kbd>G</kbd> log-skala · <kbd>mellanslag</kbd> hoppa över · <kbd>Enter</kbd> vidare</p>
     </section>
     <button id="btn-try" class="text-button hidden" type="button">Prova en övningsrunda</button>
 
@@ -74,7 +86,7 @@
       <div id="summary-emoji"></div>
       <div id="summary-r"></div>
       <p id="benchmark" aria-live="polite"></p>
-      <p id="round-history-hint">Klicka på en runda för att visa dess diagram.</p>
+      <p id="round-history-hint">Klicka på en runda för att visa dess diagram och facit.</p>
       <div id="round-history"></div>
       <div id="result-buttons">
         <button id="btn-share" type="button">Dela resultat</button>
@@ -91,11 +103,12 @@
         </form>
         <div id="lb-feedback" aria-live="polite"></div>
         <div id="lb-tabs" role="tablist" aria-label="Leaderboardperiod">
-          <button class="lb-tab selected" type="button" role="tab" aria-selected="true" data-tab="today">Idag</button>
-          <button class="lb-tab" type="button" role="tab" aria-selected="false" data-tab="total">30 dagar</button>
-          <button class="lb-tab" type="button" role="tab" aria-selected="false" data-tab="average">Snitt</button>
+          <button id="lb-tab-today" class="lb-tab selected" type="button" role="tab" aria-selected="true" aria-controls="lb-list" data-tab="today">Idag</button>
+          <button id="lb-tab-total" class="lb-tab" type="button" role="tab" aria-selected="false" aria-controls="lb-list" tabindex="-1" data-tab="total">30 dagar</button>
+          <button id="lb-tab-average" class="lb-tab" type="button" role="tab" aria-selected="false" aria-controls="lb-list" tabindex="-1" data-tab="average">Snitt</button>
         </div>
-        <div id="lb-list"></div>
+        <p id="lb-hint" class="hidden"></p>
+        <div id="lb-list" role="tabpanel" aria-labelledby="lb-tab-today"></div>
         <div id="lb-my-rank" class="hidden" aria-live="polite"></div>
       </div>
 
@@ -107,25 +120,87 @@
     <p>Historisk data · inget av detta är finansiell rådgivning</p>
   </footer>
 
-  <div id="stats-backdrop" class="hidden">
-    <section id="stats-panel" role="dialog" aria-modal="true" aria-labelledby="stats-title">
-      <div id="stats-head">
+  <div id="stats-backdrop" class="modal-backdrop hidden">
+    <section id="stats-panel" class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="stats-title">
+      <div class="modal-head">
         <h2 id="stats-title">📊 Din statistik</h2>
-        <button id="btn-stats-close" type="button" aria-label="Stäng">✕</button>
+        <button id="btn-stats-close" class="modal-close" type="button" aria-label="Stäng">✕</button>
       </div>
       <div id="stats-empty" class="hidden">Spela klart en dag så börjar statistiken fyllas på.</div>
       <div id="stats-tiles"></div>
+      <p id="stats-expectancy" class="hidden"></p>
+      <div id="stats-curve-wrap" class="hidden">
+        <h3 class="stats-subhead">Ackumulerad R (senaste 30 speldagarna)</h3>
+        <div id="stats-curve"></div>
+      </div>
       <table id="stats-choices"></table>
+      <div id="stats-stops-wrap" class="hidden">
+        <h3 class="stats-subhead">Per stoppnivå</h3>
+        <table id="stats-stops"></table>
+      </div>
+      <div id="stats-categories-wrap" class="hidden">
+        <h3 class="stats-subhead">Per bolagstyp</h3>
+        <table id="stats-categories"></table>
+      </div>
       <p id="stats-note"></p>
+      <div id="stats-prefs">
+        <label class="toggle-row" for="cb-toggle">
+          <input id="cb-toggle" type="checkbox">
+          <span>Färgblind palett (blå/orange, ihåliga upp-candles)</span>
+        </label>
+      </div>
+      <div id="stats-backup">
+        <h3 class="stats-subhead">Säkerhetskopia av din profil</h3>
+        <p class="backup-help">Flytta din streak, statistik och leaderboard-identitet till en annan enhet.</p>
+        <div class="backup-actions">
+          <button id="btn-export-copy" class="secondary-btn" type="button">Kopiera sparning</button>
+          <button id="btn-export-file" class="secondary-btn" type="button">Ladda ner JSON</button>
+          <button id="btn-import-toggle" class="secondary-btn" type="button">Importera</button>
+        </div>
+        <div id="import-box" class="hidden">
+          <label class="sr-only" for="import-text">Klistra in säkerhetskopia (JSON)</label>
+          <textarea id="import-text" rows="4" placeholder="Klistra in kopierad JSON här…"></textarea>
+          <div class="backup-actions">
+            <button id="btn-import-apply" class="retry-btn" type="button">Återställ sparning</button>
+            <label class="secondary-btn file-label" for="import-file">Välj fil…</label>
+            <input id="import-file" class="sr-only" type="file" accept="application/json,.json">
+          </div>
+          <div id="import-confirm" class="hidden">
+            <p id="import-confirm-text"></p>
+            <div class="backup-actions">
+              <button id="btn-import-confirm" class="retry-btn" type="button">Bekräfta återställning</button>
+              <button id="btn-import-cancel" class="secondary-btn" type="button">Avbryt</button>
+            </div>
+          </div>
+        </div>
+        <p id="backup-feedback" aria-live="polite"></p>
+      </div>
+    </section>
+  </div>
+
+  <div id="help-backdrop" class="modal-backdrop hidden">
+    <section id="help-panel" class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="help-title">
+      <div class="modal-head">
+        <h2 id="help-title">Så funkar Chartle</h2>
+        <button id="btn-help-close" class="modal-close" type="button" aria-label="Stäng">✕</button>
+      </div>
+      <ul class="help-list">
+        <li><strong>Fem riktiga börscharts per dag</strong> — samma för alla spelare, anonymiserade från 1962–2024. Ny dag börjar vid midnatt svensk tid.</li>
+        <li><strong>60 dagar + 10 dagars utfall:</strong> Sista synliga stängningskursen är alltid normaliserad till <strong>100</strong>. För pekaren eller fingret över diagrammet för att läsa exakta nivåer.</li>
+        <li><strong>Stop och R-multipel:</strong> Du väljer <strong>Long</strong>, <strong>Short</strong> eller <strong>Avstå</strong> (0R) samt stoppnivå (2 %, 5 % eller 8 %). Poängen är <em>utfall / risk</em>. Exempel: +10 % med 5 % stopp ger <strong>+2,0R</strong>.</li>
+        <li><strong>Gap och poängtak:</strong> Öppnar kursen förbi ditt stopp fylls du på öppningskursen (kan bli sämre än −1R). Varje runda kapas symmetriskt vid <strong>±10R</strong>.</li>
+        <li><strong>Linjerna:</strong> <span class="help-ma10">MA10</span> och <span class="help-ma20">MA20</span> är 10- och 20-dagars glidande medelvärde. I volymrutan syns även 20-dagars snittvolym.</li>
+        <li><strong>Streak:</strong> En speldag med totalt <strong>≥ 0R</strong> förlänger din streak.</li>
+      </ul>
     </section>
   </div>
 
   <!-- ?v= bumpas vid varje deploy så att ingen kör vidare på cachad kod -->
-  <script src="config.js?v=11"></script>
-  <script src="game.js?v=11"></script>
-  <script src="chart.js?v=11"></script>
-  <script src="storage.js?v=11"></script>
-  <script src="app.js?v=11"></script>
-  <script src="pwa.js?v=11"></script>
+  <script src="config.js?v=13"></script>
+  <script src="game.js?v=13"></script>
+  <script src="chart.js?v=13"></script>
+  <script src="storage.js?v=13"></script>
+  <script src="app.js?v=13"></script>
+  <script src="pwa.js?v=13"></script>
 </body>
 </html>
