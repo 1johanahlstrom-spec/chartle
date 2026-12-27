@@ -31,6 +31,11 @@ const ChartleStorage = (() => {
       state.v = 4;
     }
     state.stats ||= ChartleGame.statsFromDays(state.days, ChartleGame.ROUNDS);
+    if (state.theme === undefined) state.theme = "dark";
+    if (state.sound === undefined) state.sound = true;
+    if (state.onboardingDismissed === undefined) state.onboardingDismissed = false;
+    if (!state.indicators) state.indicators = { bb: false, sr: false, rsi: false };
+    if (!state.survivalBest) state.survivalBest = { rounds: 0, totalR: 0 };
     state.playerId ||= playerId();
     return state;
   }
@@ -142,6 +147,8 @@ const ChartleStorage = (() => {
           state.lastPlayedDay,
           ChartleGame.stockholmDayIndex(),
         ),
+        rank: ChartleGame.computeTraderRank(state).title,
+        survivalBest: state.survivalBest,
       },
     };
   }

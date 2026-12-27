@@ -24,6 +24,7 @@ from server.app import (
     RateLimiter,
     average_leaderboard,
     cached_database_healthy,
+    clean_picks,
     clear_health_cache,
     clear_leaderboard_cache,
     clean_score,
@@ -33,6 +34,8 @@ from server.app import (
     insert_score,
     requested_player_id,
     resolve_client_ip,
+    streak_leaderboard,
+    streak_leaderboard_with_rank,
     today_leaderboard,
     today_leaderboard_with_rank,
     total_leaderboard,
@@ -322,6 +325,136 @@ class LeaderboardTest(unittest.TestCase):
             third = today_leaderboard_with_rank(today, 25, self.db_path, me_id=self.bob)
             self.assertEqual(len(calls), 2)
             self.assertEqual([r["name"] for r in third["rows"]], ["Bob", "Alice"])
+
+    def test_today_summary_histogram_and_percentile(self):
+        today = self.recent(0)
+        empty = today_leaderboard_with_rank(today, 25, self.db_path)
+        self.assertEqual(empty["summary"]["count"], 0)
+        self.assertEqual(empty["summary"]["avg_r"], 0.0)
+        self.assertEqual(empty["summary"]["median_r"], 0.0)
+        self.assertIsNone(empty["summary"]["me_percentile"])
+        self.assertEqual(len(empty["summary"]["histogram"]), 6)
+
+        # 1 spelare -> me_percentile är None
+        self.score(today, self.alice, "Alice", 3.0)
+        solo = today_leaderboard_with_rank(today, 25, self.db_path, me_id=self.alice)
+        self.assertEqual(solo["summary"]["count"], 1)
+        self.assertIsNone(solo["summary"]["me_percentile"])
+
+        # 4 spelare: +6.0, +3.0, -0.5, -4.0 -> median = (+3.0 + -0.5)/2 = 1.25, avg = 1.12
+        charlie = str(uuid.uuid4())
+        dave = str(uuid.uuid4())
+        self.score(today, self.bob, "Bob", 6.0)
+        self.score(today, charlie, "Charlie", -0.5)
+        self.score(today, dave, "Dave", -4.0)
+
+        res = today_leaderboard_with_rank(today, 25, self.db_path, me_id=self.alice)
+        summary = res["summary"]
+        self.assertEqual(summary["count"], 4)
+        self.assertEqual(summary["avg_r"], 1.12)
+        self.assertEqual(summary["median_r"], 1.25)
+        self.assertEqual(summary["positive_pct"], 50)
+        self.assertEqual(summary["me_percentile"], 50)  # plats 2 av 4 -> Topp 50%
+        buckets = {b["id"]: b for b in summary["histogram"]}
+        self.assertEqual(buckets["lt_m3"]["count"], 1)
+        self.assertEqual(buckets["m1_0"]["count"], 1)
+        self.assertEqual(buckets["2_5"]["count"], 1)
+        self.assertTrue(buckets["2_5"]["is_me"])
+        self.assertEqual(buckets["gt_5"]["count"], 1)
+        self.assertFalse(buckets["gt_5"]["is_me"])
+
+    def test_round_picks_validation_and_consensus_threshold(self):
+        today = self.recent(0)
+        self.assertIsNone(clean_picks({"day": today}))
+        self.assertEqual(
+            clean_picks({"picks": ["L2", "S5", "P", "L8", "S2"]}),
+            ["L2", "S5", "P", "L8", "S2"],
+        )
+        for bad in (
+            ["L5", "S5"],                      # för få
+            ["L5", "S5", "P", "L2", "L3"],     # ogiltig stopp 3
+            ["X5", "S5", "P", "L2", "L8"],     # ogiltig riktning
+            "L5,S5,P,L2,L8",                   # inte en lista
+        ):
+            with self.subTest(picks=bad), self.assertRaises(ValueError):
+                clean_picks({"picks": bad})
+
+        # Färre än 3 spelare med picks -> round_consensus är None.
+        p1 = ["L5", "S2", "P", "L8", "L5"]
+        p2 = ["L2", "S5", "L5", "P", "S8"]
+        p3 = ["S5", "S8", "P", "L5", "L2"]
+        insert_score(
+            {"day": today, "player_id": self.alice, "name": "Alice", "day_r": 2.0, "picks": p1},
+            self.db_path,
+            max_backdate_days=None,
+        )
+        insert_score(
+            {"day": today, "player_id": self.bob, "name": "Bob", "day_r": 1.0, "picks": p2},
+            self.db_path,
+            max_backdate_days=None,
+        )
+        before = today_leaderboard_with_rank(today, 25, self.db_path)
+        self.assertIsNone(before["round_consensus"])
+
+        charlie = str(uuid.uuid4())
+        insert_score(
+            {"day": today, "player_id": charlie, "name": "Charlie", "day_r": 3.0, "picks": p3},
+            self.db_path,
+            max_backdate_days=None,
+        )
+        after = today_leaderboard_with_rank(today, 25, self.db_path)
+        consensus = after["round_consensus"]
+        self.assertEqual(len(consensus), 5)
+        # Runda 1: L, L, S -> 67% long, 33% short, 0% pass
+        self.assertEqual(consensus[0], {"long_pct": 67, "short_pct": 33, "pass_pct": 0, "total": 3})
+        # Runda 2: S, S, S -> 100% short
+        self.assertEqual(consensus[1], {"long_pct": 0, "short_pct": 100, "pass_pct": 0, "total": 3})
+        # Runda 3: P, L, P -> 33% long, 0% short, 67% pass
+        self.assertEqual(consensus[2], {"long_pct": 33, "short_pct": 0, "pass_pct": 67, "total": 3})
+
+    def test_streak_leaderboard_counts_active_positive_streaks(self):
+        today = self.recent(0)
+        charlie = str(uuid.uuid4())
+        dave = str(uuid.uuid4())
+        eve = str(uuid.uuid4())
+
+        # Alice: 3 dagar i rad t.o.m. idag (inkl. 0.0R som är positivt!)
+        self.score(today - 2, self.alice, "AliceOld", 1.0)
+        self.score(today - 1, self.alice, "Alice", 0.0)
+        self.score(today, self.alice, "Alice", 2.5)
+
+        # Bob: 2 dagar i rad t.o.m. igår (inte spelat idag än -> fortfarande aktiv!)
+        self.score(today - 3, self.bob, "Bob", -1.0)
+        self.score(today - 2, self.bob, "Bob", 1.5)
+        self.score(today - 1, self.bob, "Bob", 2.0)
+
+        # Charlie: negativ idag -> aktiv svit bruten (ska inte synas)
+        self.score(today - 1, charlie, "Charlie", 3.0)
+        self.score(today, charlie, "Charlie", -0.5)
+
+        # Dave: missade igår (senaste dag today - 2) -> aktiv svit bruten
+        self.score(today - 2, dave, "Dave", 5.0)
+
+        # Eve: delad svit 2 dagar och samma streak_r 3.5 som Bob -> delad 2:a-plats!
+        self.score(today - 1, eve, "Eve", 1.5)
+        self.score(today, eve, "Eve", 2.0)
+
+        ranked = streak_leaderboard_with_rank(2, self.db_path, me_id=eve)
+        self.assertEqual(ranked["total_players"], 3)
+        self.assertEqual([r["name"] for r in ranked["rows"]], ["Alice", "Bob"])
+        self.assertEqual(ranked["rows"][0]["streak"], 3)
+        self.assertEqual(ranked["rows"][0]["streak_r"], 3.5)
+        self.assertEqual(ranked["rows"][0]["rank"], 1)
+        self.assertEqual(ranked["rows"][1]["rank"], 2)
+        self.assertEqual(ranked["me"]["name"], "Eve")
+        self.assertEqual(ranked["me"]["rank"], 2)
+        self.assertTrue(ranked["me"]["me"])
+        self.assertNotIn("player_id", ranked["me"])
+
+        plain = streak_leaderboard(25, self.db_path, me_id=self.alice)
+        self.assertEqual([r["name"] for r in plain], ["Alice", "Bob", "Eve"])
+        self.assertTrue(plain[0]["me"])
+        self.assertTrue(all("rank" not in r and "player_id" not in r for r in plain))
 
 
 class SchemaMigrationTest(unittest.TestCase):
@@ -614,6 +747,9 @@ class ApiHttpTest(unittest.TestCase):
         self.assertEqual(ranked["me"]["rank"], 3)
         self.assertEqual(ranked["me"]["name"], "Carol")
         self.assertTrue(ranked["me"]["me"])
+        self.assertEqual(ranked["summary"]["count"], 3)
+        self.assertEqual(ranked["summary"]["me_percentile"], 100)
+        self.assertIsNone(ranked["round_consensus"])
 
         # Bakåtkompatibel lista utan with_rank
         status, plain = self.request(
@@ -625,6 +761,61 @@ class ApiHttpTest(unittest.TestCase):
         self.assertIsInstance(plain, list)
         self.assertEqual([r["name"] for r in plain], ["Bob", "Alice"])
         self.assertTrue(plain[1]["me"])
+
+        # GET /api/leaderboard/streak (med och utan with_rank)
+        status, streak_ranked = self.request(
+            "GET",
+            "/api/leaderboard/streak?limit=2&with_rank=1",
+            headers={"X-Player-Id": carol},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(streak_ranked["total_players"], 3)
+        self.assertEqual(streak_ranked["rows"][0]["name"], "Bob")
+        self.assertEqual(streak_ranked["me"]["name"], "Carol")
+        self.assertEqual(streak_ranked["me"]["streak"], 1)
+
+        status, streak_plain = self.request("GET", "/api/leaderboard/streak?limit=2")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(streak_plain, list)
+        self.assertEqual(len(streak_plain), 2)
+
+        # Ogiltiga picks avvisas med 400 utan att spara raden
+        dave = str(uuid.uuid4())
+        status, err = self.request(
+            "POST", "/api/scores",
+            {"day": today, "player_id": dave, "name": "Dave", "day_r": 1.0, "picks": ["BAD"]},
+            {"X-Real-IP": "198.51.100.5"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("rundval", err["error"])
+
+        # Giltiga picks från 3 spelare ger round_consensus via HTTP
+        for idx, (name, picks) in enumerate((
+            ("P1", ["L5", "S2", "P", "L8", "L5"]),
+            ("P2", ["L2", "S5", "P", "L5", "S2"]),
+            ("P3", ["S5", "S8", "L5", "P", "L2"]),
+        )):
+            status, _ = self.request(
+                "POST", "/api/scores",
+                {
+                    "day": today,
+                    "player_id": str(uuid.uuid4()),
+                    "name": name,
+                    "day_r": 1.0 + idx,
+                    "picks": picks,
+                },
+                {"X-Real-IP": f"198.51.100.{20 + idx}"},
+            )
+            self.assertEqual(status, 201)
+
+        status, with_consensus = self.request(
+            "GET", f"/api/leaderboard/today?day={today}&limit=10&with_rank=1"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(with_consensus["round_consensus"]), 5)
+        self.assertEqual(with_consensus["round_consensus"][0]["total"], 3)
+        self.assertEqual(with_consensus["round_consensus"][0]["long_pct"], 67)
+        self.assertEqual(with_consensus["round_consensus"][1]["short_pct"], 100)
 
         # 400, 404 och 405 på ogiltiga anrop (inkl. OPTIONS + Allow-header)
         status, _ = self.request("GET", "/api/leaderboard/today?day=abc")
