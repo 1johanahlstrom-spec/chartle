@@ -476,3 +476,398 @@ test("sma på synliga candles är oberoende av framtida data", () => {
   const withFuture = visible.concat([99, 99, 99]);
   assert.deepStrictEqual(game.sma(visible, 3), game.sma(withFuture.slice(0, 5), 3));
 });
+
+// --- 6. Volatilitetskontext, historisk era & rundanalys ------------------------
+test("visibleVolatility beräknar ADR(20) och ATR(14) utan framtida läckage", () => {
+  const base = {
+    visible: 60,
+    o: Array.from({ length: 70 }, () => 100),
+    h: Array.from({ length: 70 }, (_, i) => (i < 60 ? 102 : 250)),
+    l: Array.from({ length: 70 }, (_, i) => (i < 60 ? 98 : 40)),
+    c: Array.from({ length: 70 }, () => 100),
+  };
+  const quietFuture = {
+    visible: 60,
+    o: base.o.slice(),
+    h: Array.from({ length: 70 }, (_, i) => (i < 60 ? 102 : 100.5)),
+    l: Array.from({ length: 70 }, (_, i) => (i < 60 ? 98 : 99.5)),
+    c: base.c.slice(),
+  };
+  const v1 = game.visibleVolatility(base, 2);
+  const v2 = game.visibleVolatility(quietFuture, 2);
+  assert.deepStrictEqual(v1, v2);
+  assert.strictEqual(v1.atr14Pct, 4);
+  assert.strictEqual(v1.adr20Pct, 4.08);       // (102/98 - 1) * 100 = 4.0816%
+  assert.strictEqual(v1.stopToAtr, 0.5);
+  assert.strictEqual(v1.tightWarning, true);
+
+  const wider = game.visibleVolatility(base, 8);
+  assert.strictEqual(wider.stopToAtr, 2);
+  assert.strictEqual(wider.tightWarning, false);
+});
+
+test("historicalEra mappar kända börsregimer 1962–2024 och hanterar skräp", () => {
+  assert.match(game.historicalEra("1987-10-19").label, /Black Monday/i);
+  assert.match(game.historicalEra("2000-09-15").label, /IT-krasch/i);
+  assert.match(game.historicalEra("2008-10-10").label, /Finanskris/i);
+  assert.match(game.historicalEra("2020-03-23").label, /Coronakrasch/i);
+  assert.match(game.historicalEra("2021-02-23", "parabolic").label, /Meme/i);
+  assert.match(game.historicalEra("2022-06-15").label, /Räntechock/i);
+  assert.match(game.historicalEra("2024-03-01").label, /AI/i);
+  assert.strictEqual(game.historicalEra("ogiltigt"), null);
+  assert.strictEqual(game.historicalEra(null), null);
+});
+
+test("analyzeRound räknar MFE/MAE, wickedOut, stopp-matris och taktisk dom", () => {
+  // Priset dippar ned till 97.5 dag 1 (klipper 2%-stopp) och drar sedan till 110.
+  const wickedPuzzle = makePuzzle([
+    { o: 99.5, h: 100.5, l: 97.5, c: 99 },
+    { o: 99, h: 112, l: 98.5, c: 110 },
+  ]);
+  const wicked = game.analyzeRound(wickedPuzzle, "long", 2, {
+    decision: "2020-03-23",
+    category: "momentum",
+  });
+  assert.strictEqual(wicked.wickedOut, true);
+  assert.strictEqual(wicked.maeR, -1);
+  assert.strictEqual(wicked.hindsight.long[2], -1);
+  assert.strictEqual(wicked.hindsight.long[5], 2);
+  assert.strictEqual(wicked.hindsight.long[8], 1.25);
+  assert.deepStrictEqual(wicked.bestAlt, { choice: "long", stopPct: 5, r: 2 });
+  assert.strictEqual(wicked.verdict.code, "wicked_out");
+  assert.strictEqual(wicked.verdict.tone, "warn");
+  assert.match(wicked.era.label, /Coronakrasch/i);
+
+  // Vinnande Long till stängning med MFE över slutet och MAE under entry.
+  const winPuzzle = makePuzzle([
+    { o: 100, h: 102, l: 97, c: 101 },
+    { o: 101, h: 120, l: 100, c: 115 },
+  ]);
+  const win = game.analyzeRound(winPuzzle, "long", 5);
+  assert.strictEqual(win.mfePct, 20);
+  assert.strictEqual(win.mfeR, 4);
+  assert.strictEqual(win.mfeIndex, 61);
+  assert.strictEqual(win.maePct, -3);
+  assert.strictEqual(win.maeR, -0.6);
+  assert.strictEqual(win.maeIndex, 60);
+  assert.strictEqual(win.wickedOut, false);
+  assert.strictEqual(win.verdict.code, "big_win");
+  assert.strictEqual(win.verdict.tone, "win");
+
+  // Dubbelfälla (whipsaw): både Long 5% och Short 5% stoppas ut -> passSave!
+  const trapPuzzle = makePuzzle([
+    { o: 100, h: 106, l: 94, c: 100 },
+  ]);
+  const passTrap = game.analyzeRound(trapPuzzle, "pass", 5);
+  assert.strictEqual(passTrap.passSave, true);
+  assert.strictEqual(passTrap.verdict.code, "pass_trap");
+  assert.strictEqual(passTrap.verdict.tone, "win");
+  assert.strictEqual(passTrap.hindsight.long[5], -1);
+  assert.strictEqual(passTrap.hindsight.short[5], -1);
+  assert.strictEqual(passTrap.bestAlt.choice, "pass");
+
+  // Gap ned förbi stopp: konserverad MFE = 0, MAE = -2R.
+  const gapPuzzle = makePuzzle([{ o: 90, h: 95, l: 88, c: 92 }]);
+  const gap = game.analyzeRound(gapPuzzle, "long", 5);
+  assert.strictEqual(gap.mfeR, 0);
+  assert.strictEqual(gap.maeR, -2);
+  assert.strictEqual(gap.verdict.code, "gap_stop");
+  assert.strictEqual(gap.verdict.tone, "loss");
+});
+
+// --- 7. Trader-rang, märken, expectancy, drawdown & coaching -------------------
+test("computeTraderRank klättrar från Lärling till Börslegend med både tid och resultat", () => {
+  const fresh = game.computeTraderRank(game.emptyState());
+  assert.strictEqual(fresh.tier, 1);
+  assert.strictEqual(fresh.maxTier, 7);
+  assert.strictEqual(fresh.title, "Lärling");
+  assert.strictEqual(fresh.nextTitle, "Chartläsare");
+  assert.strictEqual(fresh.progressPct, 0);
+
+  // Hög totalR men bara 1 spelad dag ska inte hoppa över dagkravet.
+  const oneDay = game.emptyState();
+  oneDay.totalR = 40;
+  oneDay.stats.days = 1;
+  oneDay.stats.positiveDays = 1;
+  const gated = game.computeTraderRank(oneDay);
+  assert.strictEqual(gated.tier, 1);
+  assert.ok(gated.progressPct < 100);
+
+  // Veteran når högsta rangen.
+  const legend = game.emptyState();
+  legend.totalR = 120;
+  legend.streak = 20;
+  legend.stats.days = 65;
+  legend.stats.positiveDays = 45;
+  legend.stats.maxStreak = 20;
+  const top = game.computeTraderRank(legend);
+  assert.strictEqual(top.tier, 7);
+  assert.strictEqual(top.title, "Börslegend");
+  assert.strictEqual(top.nextTitle, null);
+  assert.strictEqual(top.progressPct, 100);
+});
+
+test("evaluateBadges och recordRound spårar milstolpar och märken bakåtkompatibelt", () => {
+  const emptyBadges = game.evaluateBadges(game.emptyState());
+  assert.strictEqual(emptyBadges.length, 12);
+  assert.ok(emptyBadges.every((b) => !b.unlocked && /^[a-z0-9_]+$/.test(b.icon)));
+
+  const state = game.emptyState();
+  const rounds = [
+    { choice: "long", stopPct: 2, r: 10, stopped: false, long5R: 2, category: "momentum" },
+    { choice: "pass", stopPct: 5, r: 0, stopped: false, long5R: -1, passSave: true },
+    { choice: "pass", stopPct: 5, r: 0, stopped: false, long5R: -1, passSave: true },
+    { choice: "pass", stopPct: 5, r: 0, stopped: false, long5R: -1, passSave: true },
+    { choice: "pass", stopPct: 5, r: 0, stopped: false, long5R: -1, passSave: true },
+  ];
+  rounds.forEach((round, i) => assert.strictEqual(game.recordRound(state, 0, i, round), true));
+  state.survivalBest = { rounds: 6, totalR: 4.5 };
+
+  const badges = Object.fromEntries(game.evaluateBadges(state).map((b) => [b.id, b.unlocked]));
+  assert.strictEqual(badges.first_day, true);
+  assert.strictEqual(badges.sniper, true);
+  assert.strictEqual(badges.cap_hit, true);
+  assert.strictEqual(badges.perfect_day, true);
+  assert.strictEqual(badges.beat_benchmark, true);
+  assert.strictEqual(badges.survivor, true);
+  assert.strictEqual(badges.ice_in_veins, false); // 4 passSaves, behöver 5
+  assert.ok(state.stats.milestones.unlockedBadges.includes("cap_hit"));
+  assert.strictEqual(state.stats.milestones.passSaves, 4);
+  assert.strictEqual(state.stats.milestones.beatBenchmarkDays, 1);
+});
+
+test("statsSummary beräknar expectancyR och maxDrawdownR för både stats och helt state", () => {
+  const state = game.emptyState();
+  const mk = (vals) => vals.map((r) => ({ choice: r === 0 ? "pass" : "long", stopPct: 5, r, stopped: r < 0 }));
+  // Dag 1: +3R (peak +3), Dag 2: -2R (cum +1, dd -2), Dag 3: -2R (cum -1, dd -4), Dag 4: +5R (cum +4)
+  [mk([3, 0, 0, 0, 0]), mk([-1, -1, 0, 0, 0]), mk([-1, -1, 0, 0, 0]), mk([5, 0, 0, 0, 0])].forEach((rounds, d) => {
+    rounds.forEach((round, i) => game.recordRound(state, d, i, round));
+  });
+  const fromState = game.statsSummary(state);
+  const fromStats = game.statsSummary(state.stats);
+  // 6 aktiva affärer: +3, -1, -1, -1, -1, +5 = +4R / 6 = +0.67R
+  assert.strictEqual(fromState.expectancyR, 0.67);
+  assert.strictEqual(fromState.maxDrawdownR, -4);
+  assert.strictEqual(fromStats.expectancyR, 0.67);
+  assert.strictEqual(fromStats.maxDrawdownR, -4);
+});
+
+test("coachingInsights ger konkreta svenska råd vid tydliga mönster", () => {
+  assert.deepStrictEqual(game.coachingInsights(game.emptyState()), []);
+
+  const stats = game.emptyStats();
+  game.recordDay(stats, [
+    { choice: "long", stopPct: 2, r: -1, stopped: true, category: "momentum" },
+    { choice: "long", stopPct: 2, r: -1, stopped: true, category: "momentum" },
+    { choice: "long", stopPct: 2, r: -1, stopped: true, category: "momentum" },
+    { choice: "short", stopPct: 5, r: 2, stopped: false, category: "parabolic" },
+    { choice: "short", stopPct: 5, r: 2, stopped: false, category: "parabolic" },
+  ], 1);
+  game.recordDay(stats, [
+    { choice: "short", stopPct: 5, r: 1, stopped: false, category: "parabolic" },
+    { choice: "long", stopPct: 5, r: 1, stopped: false, category: "momentum" },
+    { choice: "pass", stopPct: 5, r: 0, stopped: false },
+    { choice: "pass", stopPct: 5, r: 0, stopped: false },
+    { choice: "pass", stopPct: 5, r: 0, stopped: false },
+  ], 2);
+
+  const insights = game.coachingInsights(stats);
+  assert.ok(insights.length >= 1 && insights.length <= 2);
+  assert.strictEqual(insights[0].tone, "warn");
+  assert.match(insights[0].title, /2 %/);
+});
+
+// --- 8. Vän-duell (?c=...) & Överlevnadsläge -----------------------------------
+test("pickDuelPuzzles avslöjar aldrig dagens eller kommande 30 dagars pussel", () => {
+  const today = 15;
+  const forbidden = new Set();
+  for (let d = today; d <= today + 30; d++) {
+    for (let r = 0; r < ROUNDS; r++) forbidden.add(game.puzzleFileIndex(d * ROUNDS + r));
+  }
+  const ids = game.pickDuelPuzzles(today, ROUNDS);
+  assert.strictEqual(ids.length, ROUNDS);
+  assert.strictEqual(new Set(ids).size, ROUNDS);
+  for (const id of ids) assert.strictEqual(forbidden.has(id), false, `läckte pussel ${id}`);
+});
+
+test("encodeDuelParam, decodeDuelParam, buildDuelUrl och parseDuelQuery rundtrippar säkert", () => {
+  const ids = [42, 108, 731, 904, 1205];
+  const encoded = game.encodeDuelParam(ids);
+  assert.deepStrictEqual(game.decodeDuelParam(encoded), ids);
+
+  // Ogiltiga strängar ger null.
+  for (const bad of ["", "1-2-3", "1-1-2-3-4", "zzzz-1-2-3-4", "1-2-3-4-!@#"]) {
+    assert.strictEqual(game.decodeDuelParam(bad), null, bad);
+  }
+
+  const url = game.buildDuelUrl("https://chartle.example/?old=1", ids, 4.25, "  Johan\x00  ");
+  const parsed = game.parseDuelQuery(new URL(url).search);
+  assert.deepStrictEqual(parsed, { ids, targetR: 4.25, challengerName: "Johan" });
+});
+
+test("Överlevnadsläget mäter drawdown från topp och begränsar Avstå i rad", () => {
+  let run = game.createSurvivalRun();
+  assert.strictEqual(run.alive, true);
+  assert.strictEqual(run.rounds, 0);
+
+  run = game.advanceSurvivalRun(run, { choice: "long", r: 2.0, stopPct: 5 });
+  assert.strictEqual(run.rounds, 1);
+  assert.strictEqual(run.peakR, 2);
+  assert.strictEqual(run.drawdownR, 0);
+
+  run = game.advanceSurvivalRun(run, { choice: "pass", r: 0 });
+  run = game.advanceSurvivalRun(run, { choice: "pass", r: 0 });
+  assert.strictEqual(run.consecutivePasses, 2);
+  assert.throws(() => game.advanceSurvivalRun(run, { choice: "pass", r: 0 }), /Avstå/);
+
+  // En affär nollställer pass-räknaren; tre -1R-förluster från topp +2R ger -3.0R drawdown -> slut!
+  run = game.advanceSurvivalRun(run, { choice: "long", r: -1.0 });
+  assert.strictEqual(run.consecutivePasses, 0);
+  assert.strictEqual(run.drawdownR, -1);
+  assert.strictEqual(run.alive, true);
+
+  run = game.advanceSurvivalRun(run, { choice: "short", r: -1.0 });
+  assert.strictEqual(run.drawdownR, -2);
+  assert.strictEqual(run.alive, true);
+
+  run = game.advanceSurvivalRun(run, { choice: "long", r: -1.0 });
+  assert.strictEqual(run.drawdownR, -3);
+  assert.strictEqual(run.alive, false);
+  assert.strictEqual(run.rounds, 5);           // 5 överlevda rundor före utslagningen
+  assert.strictEqual(run.history.length, 6);
+});
+
+// --- 9. Delning, picks & nya chartle-v4-fält -----------------------------------
+test("summaryEmoji, encodeRoundPick och formatShareText följer kontrakten", () => {
+  const rounds = [
+    { choice: "long", stopPct: 5, r: 2.0 },
+    { choice: "short", stopPct: 2, r: -1.0 },
+    { choice: "pass", stopPct: 5, r: 0 },
+    { choice: "long", stopPct: 8, r: 1.5 },
+    { choice: "long", stopPct: 5, r: 0 },
+  ];
+  assert.strictEqual(game.summaryEmoji(rounds, false), "🟩 🟥 ⬜ 🟩 ⬜");
+  assert.strictEqual(game.summaryEmoji(rounds, true), "🟦 🟧 ⬜ 🟦 ⬜");
+  assert.deepStrictEqual(rounds.map(game.encodeRoundPick), ["L5", "S2", "P", "L8", "L5"]);
+
+  const dailyTxt = game.formatShareText({
+    mode: "daily",
+    puzzleNo: 12,
+    rounds,
+    totalR: 2.5,
+    streak: 4,
+    benchmarkDelta: 1.2,
+    percentile: 15,
+    url: "https://chartle.example/",
+  });
+  assert.match(dailyTxt, /^Chartle #12 🟩🟥⬜🟩⬜ \+2\.5R 🔥4\n/);
+  assert.match(dailyTxt, /\+1\.2R mot Long 5 % · Topp 15 %/);
+  assert.match(dailyTxt, /https:\/\/chartle\.example\/$/);
+
+  const duelTxt = game.formatShareText({
+    mode: "duel",
+    rounds,
+    totalR: 2.5,
+    targetR: 1.0,
+    challengerName: "Ada",
+    url: "https://chartle.example/?c=1-2-3-4-5",
+  });
+  assert.match(duelTxt, /Chartle Duell/);
+  assert.match(duelTxt, /Slog Adas \+1\.0R med \+1\.5R!/);
+
+  const survTxt = game.formatShareText({
+    mode: "survival",
+    rounds: 9,
+    totalR: 6.4,
+    bestRounds: 12,
+  });
+  assert.match(survTxt, /Chartle Överlevnad · 9 rundor · \+6\.4R/);
+});
+
+test("sanitizeStoredState validerar nya additiva chartle-v4-fält utan att bryta bakåtkompatibilitet", () => {
+  const valid = game.sanitizeStoredState({
+    v: 4,
+    theme: "light",
+    sound: false,
+    onboardingDismissed: true,
+    indicators: { bb: true, sr: false, rsi: true },
+    survivalBest: { rounds: 11, totalR: 7.45 },
+    stats: {
+      ...game.emptyStats(),
+      milestones: {
+        bestRound: 6.5,
+        passSaves: 3,
+        beatBenchmarkDays: 2,
+        perfectDays: 1,
+        maxDrawdownR: -2.5,
+        cumR: 8.0,
+        peakR: 10.5,
+        unlockedBadges: ["first_day", "sniper", "sniper"],
+      },
+    },
+  });
+  assert.strictEqual(valid.theme, "light");
+  assert.strictEqual(valid.sound, false);
+  assert.strictEqual(valid.onboardingDismissed, true);
+  assert.deepStrictEqual(valid.indicators, { bb: true, sr: false, rsi: true });
+  assert.deepStrictEqual(valid.survivalBest, { rounds: 11, totalR: 7.45 });
+  assert.deepStrictEqual(valid.stats.milestones.unlockedBadges, ["first_day", "sniper"]);
+
+  const invalid = game.sanitizeStoredState({
+    theme: "neon",
+    sound: "ja",
+    onboardingDismissed: 1,
+    indicators: "bb",
+    survivalBest: { rounds: -3, totalR: NaN },
+  });
+  assert.strictEqual(invalid.theme, undefined);
+  assert.strictEqual(invalid.sound, undefined);
+  assert.strictEqual(invalid.onboardingDismissed, undefined);
+  assert.strictEqual(invalid.indicators, undefined);
+  assert.strictEqual(invalid.survivalBest, undefined);
+});
+
+test("ChartleStorage bevarar nya chartle-v4-fält vid decode, update, export och import", async () => {
+  const fs = require("node:fs");
+  const vm = require("node:vm");
+  const store = new Map();
+  const sandbox = {
+    ChartleGame: game,
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); },
+    },
+    navigator: {},
+    crypto: require("node:crypto").webcrypto,
+  };
+  const code = fs.readFileSync(require.resolve("../docs/storage.js"), "utf8");
+  vm.runInNewContext(`${code}\nthis.__storage = ChartleStorage;`, sandbox);
+  const storage = sandbox.__storage;
+
+  const initial = storage.read();
+  assert.strictEqual(initial.theme, "dark");
+  assert.strictEqual(initial.sound, true);
+  assert.deepStrictEqual({ ...initial.indicators }, { bb: false, sr: false, rsi: false });
+  assert.deepStrictEqual({ ...initial.survivalBest }, { rounds: 0, totalR: 0 });
+
+  await storage.update((s) => {
+    s.theme = "light";
+    s.sound = false;
+    s.indicators.rsi = true;
+    s.survivalBest = { rounds: 7, totalR: 5.2 };
+    return true;
+  });
+  const exported = storage.exportData();
+  const preview = storage.parseBackup(exported);
+  assert.strictEqual(preview.summary.rank, "Lärling");
+  assert.deepStrictEqual({ ...preview.summary.survivalBest }, { rounds: 7, totalR: 5.2 });
+
+  store.clear();
+  await storage.importData(exported);
+  const restored = storage.read();
+  assert.strictEqual(restored.theme, "light");
+  assert.strictEqual(restored.sound, false);
+  assert.strictEqual(restored.indicators.rsi, true);
+  assert.deepStrictEqual({ ...restored.survivalBest }, { rounds: 7, totalR: 5.2 });
+});

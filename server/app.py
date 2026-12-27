@@ -8,6 +8,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import signal
 import sqlite3
 import threading
@@ -47,6 +48,19 @@ DB_MAX_DAY_R = 300.0
 # Tillåt dagens dag samt gårdagen (marginal precis efter Stockholmsmidnatt),
 # men inte bakåtdatering av veckor gamla dagar i 30-dagarslistan.
 MAX_BACKDATE_DAYS = 1
+
+ROUNDS_PER_DAY = 5
+MIN_CONSENSUS_PLAYERS = 3
+_PICK_RE = re.compile(r"^(?:L[258]|S[258]|P)$")
+
+_HISTOGRAM_BUCKETS: tuple[tuple[str, str, float | None, float | None], ...] = (
+    ("lt_m3", "<-3R", None, -3.0),
+    ("m3_m1", "-3..-1R", -3.0, -1.0),
+    ("m1_0", "-1..0R", -1.0, 0.0),
+    ("0_2", "0..+2R", 0.0, 2.0),
+    ("2_5", "+2..+5R", 2.0, 5.0),
+    ("gt_5", "+5R+", 5.0, None),
+)
 
 # Rate limiting per IP. Hindrar att någon fyller databasen med nya UUID:n.
 RATE_LIMIT = 10
@@ -143,6 +157,16 @@ def init_db(db_path: Path | None = None) -> None:
         )
         db.execute(
             "CREATE INDEX IF NOT EXISTS scores_player_idx ON scores(player_id, id DESC)"
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS round_picks (
+                day       INTEGER NOT NULL CHECK (day >= 1),
+                player_id TEXT NOT NULL,
+                picks     TEXT NOT NULL,
+                PRIMARY KEY (day, player_id)
+            )
+            """
         )
     clear_health_cache()
     clear_leaderboard_cache()
@@ -314,6 +338,21 @@ def clean_score(
     return day, player_id, name, day_r
 
 
+def clean_picks(payload: object) -> list[str] | None:
+    """Validera valfria rundval (5 poster av formen L2/L5/L8/S2/S5/S8/P)."""
+    if not isinstance(payload, dict) or "picks" not in payload or payload["picks"] is None:
+        return None
+    raw_picks = payload["picks"]
+    if not isinstance(raw_picks, list) or len(raw_picks) != ROUNDS_PER_DAY:
+        raise ValueError("Ogiltiga rundval")
+    cleaned: list[str] = []
+    for item in raw_picks:
+        if not isinstance(item, str) or not _PICK_RE.match(item):
+            raise ValueError("Ogiltiga rundval")
+        cleaned.append(item)
+    return cleaned
+
+
 def insert_score(
     payload: object,
     db_path: Path | None = None,
@@ -321,17 +360,23 @@ def insert_score(
     max_backdate_days: int | None = MAX_BACKDATE_DAYS,
 ) -> None:
     score = clean_score(payload, max_backdate_days=max_backdate_days)
+    picks = clean_picks(payload)
     with database(db_path) as db:
         db.execute(
             "INSERT INTO scores(day, player_id, name, day_r) VALUES (?, ?, ?, ?)",
             score,
         )
+        if picks is not None:
+            db.execute(
+                "INSERT OR REPLACE INTO round_picks(day, player_id, picks) VALUES (?, ?, ?)",
+                (score[0], score[1], json.dumps(picks, separators=(",", ":"))),
+            )
     clear_leaderboard_cache()
 
 
 _lb_cache_lock = threading.Lock()
 # Nyckel: (db_path, kind, scope_key) -> (created_monotonic, db_fingerprint, snapshot)
-_lb_cache: dict[tuple[Path, str, object], tuple[float, tuple[int, int, int, int], list[dict]]] = {}
+_lb_cache: dict[tuple[Path, str, object], tuple[float, tuple[int, int, int, int], object]] = {}
 
 
 def clear_leaderboard_cache() -> None:
@@ -360,7 +405,7 @@ def _cached_snapshot(
     kind: str,
     scope_key: object,
     loader,
-) -> list[dict]:
+):
     path = _db_path(db_path)
     key = (path, kind, scope_key)
     fp = _db_fingerprint(path)
@@ -417,13 +462,122 @@ def _load_today_snapshot(day: int, db_path: Path | None = None) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def _normalize_zero(value: float) -> float:
+    return 0.0 if value == 0 else value
+
+
+def _bucket_index(value: float) -> int:
+    for idx, (_bid, _label, low, high) in enumerate(_HISTOGRAM_BUCKETS):
+        if low is None and high is not None and value < high:
+            return idx
+        if low is not None and high is None and value >= low:
+            return idx
+        if low is not None and high is not None and low <= value < high:
+            return idx
+    return len(_HISTOGRAM_BUCKETS) - 1
+
+
+def _build_today_summary(snapshot: list[dict], me_row: dict | None) -> dict:
+    count = len(snapshot)
+    counts = [0] * len(_HISTOGRAM_BUCKETS)
+    me_bucket = _bucket_index(float(me_row["day_r"])) if me_row is not None else -1
+
+    if count == 0:
+        histogram = [
+            {"id": bid, "label": label, "count": 0, "is_me": False}
+            for bid, label, _low, _high in _HISTOGRAM_BUCKETS
+        ]
+        return {
+            "count": 0,
+            "avg_r": 0.0,
+            "median_r": 0.0,
+            "positive_pct": 0,
+            "histogram": histogram,
+            "me_percentile": None,
+        }
+
+    # snapshot är redan sorterad på day_r DESC.
+    values = [float(row["day_r"]) for row in snapshot]
+    for val in values:
+        counts[_bucket_index(val)] += 1
+    avg_r = _normalize_zero(round(sum(values) / count, 2))
+    mid = count // 2
+    median_raw = values[mid] if count % 2 == 1 else (values[mid - 1] + values[mid]) / 2.0
+    median_r = _normalize_zero(round(median_raw, 2))
+    positive_pct = round(sum(1 for val in values if val >= 0) * 100 / count)
+    histogram = [
+        {
+            "id": bid,
+            "label": label,
+            "count": counts[idx],
+            "is_me": idx == me_bucket,
+        }
+        for idx, (bid, label, _low, _high) in enumerate(_HISTOGRAM_BUCKETS)
+    ]
+    me_percentile = None
+    if me_row is not None and count >= 2:
+        me_percentile = max(1, min(100, math.ceil(int(me_row["rank"]) * 100 / count)))
+    return {
+        "count": count,
+        "avg_r": avg_r,
+        "median_r": median_r,
+        "positive_pct": positive_pct,
+        "histogram": histogram,
+        "me_percentile": me_percentile,
+    }
+
+
+def _load_round_consensus(day: int, db_path: Path | None = None) -> list[dict] | None:
+    with database(db_path) as db:
+        rows = db.execute(
+            "SELECT picks FROM round_picks WHERE day = ?",
+            (day,),
+        ).fetchall()
+    parsed: list[list[str]] = []
+    for row in rows:
+        try:
+            items = json.loads(row["picks"])
+        except (TypeError, ValueError):
+            continue
+        if (
+            isinstance(items, list)
+            and len(items) == ROUNDS_PER_DAY
+            and all(isinstance(p, str) and _PICK_RE.match(p) for p in items)
+        ):
+            parsed.append(items)
+    total = len(parsed)
+    if total < MIN_CONSENSUS_PLAYERS:
+        return None
+    consensus: list[dict] = []
+    for idx in range(ROUNDS_PER_DAY):
+        long_n = sum(1 for p in parsed if p[idx].startswith("L"))
+        short_n = sum(1 for p in parsed if p[idx].startswith("S"))
+        long_pct = round(long_n * 100 / total)
+        short_pct = round(short_n * 100 / total)
+        pass_pct = max(0, 100 - long_pct - short_pct)
+        consensus.append(
+            {
+                "long_pct": long_pct,
+                "short_pct": short_pct,
+                "pass_pct": pass_pct,
+                "total": total,
+            }
+        )
+    return consensus
+
+
 def today_leaderboard_with_rank(
     day: int, limit: int, db_path: Path | None = None, me_id: str | None = None
 ) -> dict:
     snapshot = _cached_snapshot(
         db_path, "today", day, lambda: _load_today_snapshot(day, db_path)
     )
-    return _project_ranked(snapshot, limit, me_id)
+    result = _project_ranked(snapshot, limit, me_id)
+    result["summary"] = _build_today_summary(snapshot, result["me"])
+    result["round_consensus"] = _cached_snapshot(
+        db_path, "picks", day, lambda: _load_round_consensus(day, db_path)
+    )
+    return result
 
 
 def today_leaderboard(
@@ -545,6 +699,89 @@ def average_leaderboard(
     limit: int, db_path: Path | None = None, me_id: str | None = None
 ) -> list[dict]:
     return window_leaderboard(limit, db_path, "average", me_id)
+
+
+def _load_streak_snapshot(today: int, db_path: Path | None = None) -> list[dict]:
+    """Aktiva positiva sviter (konsekutiva dagar med day_r >= 0 t.o.m. idag eller igår)."""
+    with database(db_path) as db:
+        rows = db.execute(
+            """
+            SELECT player_id, name, day, day_r, id
+            FROM scores
+            WHERE day <= ?
+            ORDER BY player_id ASC, day DESC, id DESC
+            """,
+            (today,),
+        ).fetchall()
+
+    by_player: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        by_player[row["player_id"]].append(dict(row))
+
+    active: list[dict] = []
+    for player_id, entries in by_player.items():
+        latest_name = max(entries, key=lambda r: r["id"])["name"]
+        total_days = len(entries)
+        most_recent_day = int(entries[0]["day"])
+        if most_recent_day < today - 1:
+            continue
+        streak = 0
+        streak_cents = 0
+        expected_day = most_recent_day
+        for entry in entries:
+            entry_day = int(entry["day"])
+            entry_r = float(entry["day_r"])
+            if entry_day != expected_day or entry_r < 0:
+                break
+            streak += 1
+            streak_cents += round(entry_r * 100)
+            expected_day -= 1
+        if streak >= 1:
+            active.append(
+                {
+                    "player_id": player_id,
+                    "name": latest_name,
+                    "streak": streak,
+                    "streak_r": _normalize_zero(round(streak_cents / 100.0, 2)),
+                    "days": total_days,
+                }
+            )
+
+    active.sort(
+        key=lambda item: (
+            -item["streak"],
+            -item["streak_r"],
+            item["name"].casefold(),
+            item["player_id"],
+        )
+    )
+    ranked: list[dict] = []
+    prev_key = None
+    prev_rank = 0
+    for idx, item in enumerate(active):
+        tie_key = (item["streak"], item["streak_r"])
+        rank = prev_rank if tie_key == prev_key else idx + 1
+        prev_key = tie_key
+        prev_rank = rank
+        ranked.append({"rank": rank, **item})
+    return ranked
+
+
+def streak_leaderboard_with_rank(
+    limit: int, db_path: Path | None = None, me_id: str | None = None
+) -> dict:
+    today = current_puzzle_no()
+    snapshot = _cached_snapshot(
+        db_path, "streak", today, lambda: _load_streak_snapshot(today, db_path)
+    )
+    return _project_ranked(snapshot, limit, me_id)
+
+
+def streak_leaderboard(
+    limit: int, db_path: Path | None = None, me_id: str | None = None
+) -> list[dict]:
+    data = streak_leaderboard_with_rank(limit, db_path, me_id)
+    return [{k: v for k, v in row.items() if k != "rank"} for row in data["rows"]]
 
 
 class RateLimiter:
@@ -674,6 +911,14 @@ class ChartleHandler(BaseHTTPRequestHandler):
                     window_leaderboard_with_rank(limit, order="average", me_id=me_id)
                     if with_rank
                     else average_leaderboard(limit, me_id=me_id)
+                )
+            elif parsed.path == "/api/leaderboard/streak":
+                limit = row_limit(query)
+                status = 200
+                body = (
+                    streak_leaderboard_with_rank(limit, me_id=me_id)
+                    if with_rank
+                    else streak_leaderboard(limit, me_id=me_id)
                 )
             else:
                 self.send_json(404, {"error": "Hittades inte"}, send_body=send_body)
