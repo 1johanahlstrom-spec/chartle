@@ -4,20 +4,23 @@
 //
 // Cachen är delad i två: SHELL_CACHE förnyas vid varje frontend-deploy, medan
 // ASSET_CACHE behåller oföränderliga pussel och ikoner mellan deployer.
-const SHELL_CACHE = "chartle-shell-v13";
+const SHELL_CACHE = "chartle-shell-v14";
 const ASSET_CACHE = "chartle-assets-v1";
 const MAX_CACHED_PUZZLES = 100;
 const TRIM_EVERY_N_CACHES = 20;
 let cachedPuzzlesSinceTrim = 0;
 const APP_SHELL = [
   "./",
-  "style.css?v=13",
-  "config.js?v=13",
-  "game.js?v=13",
-  "chart.js?v=13",
-  "storage.js?v=13",
-  "app.js?v=13",
-  "pwa.js?v=13",
+  "style.css?v=14",
+  "config.js?v=14",
+  "indicators.js?v=14",
+  "game.js?v=14",
+  "storage.js?v=14",
+  "chart.js?v=14",
+  "sound.js?v=14",
+  "sharecard.js?v=14",
+  "app.js?v=14",
+  "pwa.js?v=14",
   "manifest.webmanifest",
 ];
 const STATIC_ASSETS = [
