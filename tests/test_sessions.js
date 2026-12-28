@@ -5,8 +5,20 @@ const game = require("../docs/game.js");
 const base = process.env.CHARTLE_URL || "http://127.0.0.1:8137";
 const errors = [];
 const savedState = page => page.evaluate(() => JSON.parse(localStorage.getItem("chartle-v4")));
-const ready = page => page.waitForSelector("#controls:not(.hidden) #btn-long:not(:disabled)");
-const visible = (page, id) => page.waitForSelector("#" + id + ":not(.hidden)");
+// Interval-polling (50 ms) undviker Puppeteer 25:s MutationPoller-race när sista
+// DOM-mutationen sker mellan första async-kollen och observer.observe().
+const ready = page => page.waitForFunction(
+  () => document.querySelector("#controls:not(.hidden) #btn-long:not(:disabled)"),
+  { polling: 50 },
+);
+const visible = (page, id) => page.waitForFunction(
+  (elId) => {
+    const el = document.getElementById(elId);
+    return Boolean(el && !el.classList.contains("hidden"));
+  },
+  { polling: 50 },
+  id,
+);
 
 async function newPage(context, { time, fallback = false, stale = false } = {}) {
   const page = await context.newPage();

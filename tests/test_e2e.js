@@ -70,6 +70,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       legend: [...el.querySelectorAll(".legend-label")].map((n) => n.textContent),
       puzzleNo: document.querySelector("#puzzle-no").textContent,
       noticeHidden: document.querySelector("#notice").classList.contains("hidden"),
+      onboardingVisible: !document.querySelector("#onboarding-strip").classList.contains("hidden"),
+      atrText: document.querySelector("#atr-badge").textContent,
+      stopReadout: document.querySelector("#stop-levels-readout").textContent,
+      roundDots: document.querySelectorAll("#round-progress .round-dot").length,
+      currentDots: document.querySelectorAll("#round-progress .round-dot.is-current").length,
     };
   });
   log("1. Rendering:", JSON.stringify(chart, null, 2));
@@ -82,23 +87,66 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   if (!chart.divider) problems.push("Beslutsdagslinjen saknas i diagrammet");
   if (chart.stopPreviews.length !== 2 || chart.stopPreviews[0].level !== 95)
     problems.push(`Förhandsvisning av 5 %-stopp saknas: ${JSON.stringify(chart.stopPreviews)}`);
+  if (!chart.onboardingVisible) problems.push("Snabbguiden (#onboarding-strip) visades inte för ny spelare");
+  if (!chart.atrText.includes("ATR")) problems.push(`ATR-badge saknas: "${chart.atrText}"`);
+  if (!chart.stopReadout.includes("95") || !chart.stopReadout.includes("105"))
+    problems.push(`Stopp-readout fel vid 5 %: "${chart.stopReadout}"`);
+  if (chart.roundDots !== 5 || chart.currentDots !== 1)
+    problems.push(`Rundprickar fel: ${chart.roundDots} st, ${chart.currentDots} aktiv`);
 
   // Växla stopp till 8 % och kontrollera att förhandsvisningen uppdateras live.
   await page.click('.stop-btn[data-stop="8"]');
-  const preview8 = await page.evaluate(() =>
-    [...document.querySelectorAll("#chart [data-stop-preview]")].map((n) => Number(n.dataset.stopLevel)));
-  if (preview8[0] !== 92 || preview8[1] !== 108)
+  const preview8 = await page.evaluate(() => ({
+    levels: [...document.querySelectorAll("#chart [data-stop-preview]")].map((n) => Number(n.dataset.stopLevel)),
+    readout: document.querySelector("#stop-levels-readout").textContent,
+  }));
+  if (preview8.levels[0] !== 92 || preview8.levels[1] !== 108 || !preview8.readout.includes("92"))
     problems.push(`Stopp-förhandsvisning uppdaterades inte vid 8 %: ${JSON.stringify(preview8)}`);
   await page.click('.stop-btn[data-stop="5"]');
 
-  // Hover på Long ska visa riskzon och +1R/+2R-referenslinjer.
+  // Hover på Long ska visa riskzon, +1R/+2R-referenslinjer och uppdatera stopp-readout.
   await page.hover("#btn-long");
   const hoverPreview = await page.evaluate(() => ({
     riskZone: document.querySelector("#chart [data-risk-zone]")?.dataset.riskZone || null,
     targets: [...document.querySelectorAll("#chart [data-target-preview]")].map((n) => n.dataset.targetPreview),
+    readout: document.querySelector("#stop-levels-readout").textContent,
+    readoutLong: document.querySelector("#stop-levels-readout").classList.contains("is-long"),
   }));
-  if (hoverPreview.riskZone !== "long" || !hoverPreview.targets.length)
-    problems.push(`Hover på Long saknade riskzon/mål: ${JSON.stringify(hoverPreview)}`);
+  if (hoverPreview.riskZone !== "long" || !hoverPreview.targets.length || !hoverPreview.readoutLong)
+    problems.push(`Hover på Long saknade riskzon/mål/readout: ${JSON.stringify(hoverPreview)}`);
+
+  // Indikatorer (BB, S/R, RSI) är av som standard, kan växlas och sparas.
+  for (const [btnId, key] of [["#btn-ind-bb", "bb"], ["#btn-ind-sr", "sr"], ["#btn-ind-rsi", "rsi"]]) {
+    await page.click(btnId);
+    await page.waitForFunction((k) => JSON.parse(localStorage.getItem("chartle-v4"))?.indicators?.[k] === true, { timeout: 5000 }, key);
+    const hasInd = await page.evaluate((k) => !!document.querySelector(`#chart [data-indicator="${k}"]`), key);
+    if (!hasInd) problems.push(`Indikator ${key} renderades inte i SVG`);
+  }
+  for (const [btnId, key] of [["#btn-ind-bb", "bb"], ["#btn-ind-sr", "sr"], ["#btn-ind-rsi", "rsi"]]) {
+    await page.click(btnId);
+    await page.waitForFunction((k) => JSON.parse(localStorage.getItem("chartle-v4"))?.indicators?.[k] === false, { timeout: 5000 }, key);
+  }
+  const maAfterInd = await page.evaluate(() => document.querySelectorAll("#chart [data-ma]").length);
+  if (maAfterInd !== 2) problems.push(`Efter indikatorväxling förväntades 2 [data-ma], fick ${maAfterInd}`);
+
+  // Tema (ljust/mörkt) & Ljud (M-genväg) sparas i chartle-v4.
+  await page.click("#btn-theme");
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("chartle-v4"))?.theme === "light", { timeout: 5000 });
+  const lightState = await page.evaluate(() => ({
+    bodyLight: document.body.classList.contains("theme-light"),
+    svgTheme: document.querySelector("#chart svg.chart-svg")?.dataset.theme,
+  }));
+  if (!lightState.bodyLight || lightState.svgTheme !== "light")
+    problems.push(`Ljust tema aktiverades inte: ${JSON.stringify(lightState)}`);
+  await page.keyboard.press("t");
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("chartle-v4"))?.theme === "dark", { timeout: 5000 });
+
+  await page.keyboard.press("m");
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("chartle-v4"))?.sound === false, { timeout: 5000 });
+  const mutedBtn = await page.evaluate(() => document.querySelector("#btn-sound").getAttribute("aria-pressed"));
+  if (mutedBtn !== "false") problems.push(`Tangent M tystade inte ljudknappen: ${mutedBtn}`);
+  await page.click("#btn-sound");
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("chartle-v4"))?.sound === true, { timeout: 5000 });
 
   // Log-skala: knapp + tangent G växlar data-scale och sparas i localStorage.
   await page.click("#btn-log-scale");
@@ -132,8 +180,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     problems.push(`Hårkorset läckte utfallsdag före beslut: "${crosshair.text}"`);
   await page.mouse.move(1, 1);
 
-  // ---- 2. Spela en runda ----
+  // ---- 2. Spela en runda (och verifiera playback-HUD + ingen förtida rundökning) ----
   await page.click("#btn-long");
+  await sleep(220);
+  const duringPlayback = await page.evaluate(() => ({
+    roundNo: document.querySelector("#round-no").textContent,
+    hudVisible: !document.querySelector("#playback-hud").classList.contains("hidden"),
+    controlsHidden: document.querySelector("#controls").classList.contains("hidden"),
+    pbDay: document.querySelector("#playback-day").textContent,
+  }));
+  if (duringPlayback.roundNo !== "1" || !duringPlayback.hudVisible || !duringPlayback.controlsHidden ||
+      !/Dag \d+ \/ 10/.test(duringPlayback.pbDay))
+    problems.push(`Playback-HUD eller rundräknare fel under utspelning: ${JSON.stringify(duringPlayback)}`);
   await page.waitForSelector("#round-result:not(.hidden)", { timeout: 15000 });
   const round1 = await page.evaluate(() => ({
     score: document.querySelector("#result-score").textContent,
@@ -141,6 +199,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     candles: document.querySelectorAll("#chart [data-candle]").length,
     exitMarker: !!document.querySelector("#chart [data-exit]"),
     next: document.querySelector("#btn-next").textContent,
+    roundNoStill1: document.querySelector("#round-no").textContent,
+    onboardingHidden: document.querySelector("#onboarding-strip").classList.contains("hidden"),
+    verdictVisible: !document.querySelector("#result-verdict").classList.contains("hidden"),
+    eraVisible: !document.querySelector("#result-era").classList.contains("hidden"),
+    excursionVisible: !document.querySelector("#result-excursion").classList.contains("hidden"),
+    hindsightChips: document.querySelectorAll("#result-hindsight .hindsight-chip").length,
+    chosenChips: document.querySelectorAll("#result-hindsight .hindsight-chip.is-chosen").length,
     stored: JSON.parse(localStorage.getItem("chartle-v4")),
   }));
   log("\n2. Efter runda 1:", round1.score, "|", round1.next);
@@ -148,6 +213,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   log("   candles efter utspelning:", round1.candles);
   if (round1.candles !== 70) problems.push(`Utspelningen ritade ${round1.candles}/70 candles`);
   if (!round1.exitMarker) problems.push("Utgångsdiamanten ritades inte efter Long");
+  if (round1.roundNoStill1 !== "1")
+    problems.push(`Rundräknaren hoppade i förtid till ${round1.roundNoStill1} på resultatkortet`);
+  if (!round1.onboardingHidden) problems.push("Snabbguiden stängdes inte automatiskt efter första rundan");
+  if (!round1.verdictVisible || !round1.eraVisible || !round1.excursionVisible ||
+      round1.hindsightChips !== 6 || round1.chosenChips !== 1)
+    problems.push(`Taktiskt facit saknade delar: ${JSON.stringify(round1)}`);
   const dayKey = Object.keys(round1.stored.days)[0];
   if (round1.stored.days[dayKey].rounds.length !== 1)
     problems.push("Rundan sparades inte i localStorage");
@@ -170,6 +241,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await page.waitForSelector("#controls:not(.hidden) #btn-long:not(:disabled)", { timeout: 10000 });
     await page.click(i % 2 ? "#btn-short" : "#btn-pass");
     await page.waitForSelector("#round-result:not(.hidden)", { timeout: 15000 });
+    if (i === 5) {
+      const r5Header = await page.evaluate(() => ({
+        roundNo: document.querySelector("#round-no").textContent,
+        doneHidden: document.querySelector("#round-done-label").classList.contains("hidden"),
+      }));
+      if (r5Header.roundNo !== "5" || !r5Header.doneHidden)
+        problems.push(`Runda 5 hoppade till Klart idag före #btn-next: ${JSON.stringify(r5Header)}`);
+    }
     await page.click("#btn-next");
     await sleep(300);
   }
@@ -255,6 +334,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     stopRows: [...document.querySelectorAll("#stats-stops tr")].slice(1).length,
     catRows: [...document.querySelectorAll("#stats-categories tr")].slice(1).length,
     expectancyHidden: document.querySelector("#stats-expectancy").classList.contains("hidden"),
+    rankVisible: !document.querySelector("#stats-rank-card").classList.contains("hidden"),
+    rankHasMeter: !!document.querySelector("#stats-rank-card progress.rank-meter"),
+    advMetrics: document.querySelectorAll("#stats-advanced .adv-metric").length,
+    badgesTotal: document.querySelectorAll("#stats-badges .badge-card").length,
+    badgesUnlocked: document.querySelectorAll("#stats-badges .badge-card.is-unlocked").length,
+    badgeSvgs: document.querySelectorAll("#stats-badges .badge-icon svg").length,
     note: document.querySelector("#stats-note").textContent,
     emptyHidden: document.querySelector("#stats-empty").classList.contains("hidden"),
     stored: JSON.parse(localStorage.getItem("chartle-v4")).stats,
@@ -262,6 +347,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   log("\n4c. Statistik:", JSON.stringify(stats.tiles), "|", stats.note);
   stats.choiceRows.forEach((row) => log("     " + row.join("  ")));
   if (stats.tiles.length !== 6) problems.push(`Statistiken visar ${stats.tiles.length} rutor, väntade 6`);
+  if (!stats.rankVisible || !stats.rankHasMeter) problems.push("Rangkort/progressmätare saknas i statistiken");
+  if (stats.advMetrics !== 2) problems.push(`Förväntade 2 avancerade nyckeltal, fick ${stats.advMetrics}`);
+  if (stats.badgesTotal !== 12 || stats.badgesUnlocked < 1 || stats.badgeSvgs !== 12)
+    problems.push(`Utmärkelser fel: ${stats.badgesTotal} kort, ${stats.badgesUnlocked} upplåsta, ${stats.badgeSvgs} SVG`);
   if (!stats.emptyHidden) problems.push("Tomtexten visas trots en spelad dag");
   if (stats.stored.days !== 1) problems.push(`stats.days är ${stats.stored.days}, väntade 1`);
   if (stats.stopRows !== 3) problems.push(`Stopptabellen har ${stats.stopRows} rader, väntade 3`);
@@ -397,7 +486,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   if (!submittedView.meRow.includes(testName))
     problems.push(`Egen rad markerades inte med .me på leaderboarden: "${submittedView.meRow}"`);
 
-  for (const tab of ["total", "average"]) {
+  for (const tab of ["total", "average", "streak"]) {
     await page.click(`.lb-tab[data-tab="${tab}"]`);
     await sleep(600);
     const view = await page.evaluate(() => ({
@@ -405,14 +494,58 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       label: document.querySelector(".lb-tab.selected").textContent,
       myRank: document.querySelector("#lb-my-rank").textContent.trim(),
       myRankHidden: document.querySelector("#lb-my-rank").classList.contains("hidden"),
+      meRow: document.querySelector("#lb-list tr.me")?.textContent.trim() || "",
     }));
     log(`   ${view.label}:`, view.text.slice(0, 90));
     if (view.text.includes("Kunde inte ladda"))
       problems.push(`Fliken ${tab} kunde inte hämta sin lista`);
     if (tab === "average" && (view.myRankHidden || !view.myRank.includes("1 av 3")))
       problems.push(`Snittfliken saknade 1-av-3-progress i #lb-my-rank: ${JSON.stringify(view)}`);
+    if (tab === "streak" && !view.meRow.includes(testName))
+      problems.push(`Streakfliken saknade egen rad: ${JSON.stringify(view)}`);
   }
+
+  // Lägg till två fler spelare idag (med picks) för att verifiera community-pulse, percentil och konsensus.
+  const todayNo = require("../docs/game.js").stockholmDayIndex() + 1;
+  await page.evaluate(async (dayNo) => {
+    for (const [id, name, dayR, picks] of [
+      ["22222222-2222-4222-8222-222222222222", "Spelare2", 3.5, ["L5", "L5", "S5", "P", "L5"]],
+      ["33333333-3333-4333-8333-333333333333", "Spelare3", -1.5, ["L5", "P", "S5", "S5", "P"]],
+    ]) {
+      await fetch("/api/scores", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ day: dayNo, player_id: id, name, day_r: dayR, picks }),
+      });
+    }
+  }, todayNo);
   await page.click('.lb-tab[data-tab="today"]');
+  await sleep(600);
+  const pulseAndCard = await page.evaluate(() => {
+    const canvas = window.ChartleShareCard.renderToCanvas({
+      title: "Chartle #1",
+      rounds: [{ choice: "long", r: 1.5 }, { choice: "pass", r: 0 }, { choice: "short", r: -1 }, { choice: "long", r: 2 }, { choice: "pass", r: 0 }],
+      totalR: 2.5,
+      streak: 3,
+      percentile: 34,
+    });
+    return {
+      pulseVisible: !document.querySelector("#community-pulse").classList.contains("hidden"),
+      pulseText: document.querySelector("#community-pulse")?.textContent || "",
+      histBars: document.querySelectorAll("#community-pulse [data-hist-bucket]").length,
+      histMe: !!document.querySelector("#community-pulse [data-hist-me]"),
+      caption: document.querySelector("#review-caption")?.textContent || "",
+      cardSize: `${canvas.width}x${canvas.height}`,
+    };
+  });
+  log("   Community pulse & sharecard:", JSON.stringify(pulseAndCard));
+  if (!pulseAndCard.pulseVisible || !pulseAndCard.pulseText.includes("Median") ||
+      pulseAndCard.histBars !== 6 || !pulseAndCard.histMe)
+    problems.push(`Community pulse/histogram saknas: ${JSON.stringify(pulseAndCard)}`);
+  if (!pulseAndCard.caption.includes("Fältet:"))
+    problems.push(`Rundkonsensus saknas i #review-caption: "${pulseAndCard.caption}"`);
+  if (pulseAndCard.cardSize !== "800x440")
+    problems.push(`Bildkort fick oväntad storlek: ${pulseAndCard.cardSize}`);
 
   // ---- 6. Trasigt pussel ger felmeddelande + försök igen, inte vit ruta ----
   const broken = await browser.newPage();
@@ -574,6 +707,75 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     problems.push(`Offline-summeringen visar ${offlineSummary.total}, väntade +5.0R`);
   if (!offlineSummary.chartError) problems.push("Offline-pusslet gav inget felmeddelande");
   if (!offlineSummary.streak.includes("2")) problems.push("Streaken försvann i offline-summeringen");
+
+  // ---- 11. Vän-duell (?c=...) utan att mutera state.days ----
+  const duelCtx = await browser.createBrowserContext();
+  const duelPage = await duelCtx.newPage();
+  watch(duelPage, "duel");
+  await duelPage.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+  const duelUrl = require("../docs/game.js").buildDuelUrl(BASE, [10, 11, 12, 13, 14], 1.5, "Anna");
+  await duelPage.goto(duelUrl, { waitUntil: "networkidle0" });
+  await duelPage.waitForSelector("#controls:not(.hidden) #btn-long:not(:disabled)");
+  const duelStart = await duelPage.evaluate(() => ({
+    bannerVisible: !document.querySelector("#duel-banner").classList.contains("hidden"),
+    bannerText: document.querySelector("#duel-info").textContent,
+    puzzleNo: document.querySelector("#puzzle-no").textContent,
+  }));
+  if (!duelStart.bannerVisible || !duelStart.bannerText.includes("Anna") || duelStart.puzzleNo !== "duell")
+    problems.push(`Duell-läget laddade fel banner: ${JSON.stringify(duelStart)}`);
+  for (let i = 0; i < 5; i++) {
+    await duelPage.waitForSelector("#controls:not(.hidden) #btn-pass:not(:disabled)", { timeout: 10000 });
+    await duelPage.click(i === 0 ? "#btn-long" : "#btn-pass");
+    await duelPage.waitForSelector("#round-result:not(.hidden)", { timeout: 10000 });
+    await duelPage.click("#btn-next");
+  }
+  await duelPage.waitForSelector("#day-summary:not(.hidden)", { timeout: 10000 });
+  const duelEnd = await duelPage.evaluate(() => ({
+    bench: document.querySelector("#benchmark").textContent,
+    lbHidden: document.querySelector("#leaderboard").classList.contains("hidden"),
+    rows: document.querySelectorAll("#round-history tr").length,
+    days: Object.keys(JSON.parse(localStorage.getItem("chartle-v4") || "{}").days || {}),
+  }));
+  log("\n11. Duell:", JSON.stringify(duelEnd));
+  if (!duelEnd.bench.includes("Annas") || !duelEnd.lbHidden || duelEnd.rows !== 5 || duelEnd.days.length !== 0)
+    problems.push(`Duell-summeringen eller isoleringen brast: ${JSON.stringify(duelEnd)}`);
+  await duelCtx.close();
+
+  // ---- 12. Överlevnadsläge (?mode=survival): max 2 Avstå i rad & state.days orörd ----
+  const survCtx = await browser.createBrowserContext();
+  const survPage = await survCtx.newPage();
+  watch(survPage, "survival");
+  await survPage.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+  await survPage.goto(`${BASE}/?mode=survival`, { waitUntil: "networkidle0" });
+  await survPage.waitForSelector("#controls:not(.hidden) #btn-pass:not(:disabled)");
+  const survBanner = await survPage.evaluate(() => ({
+    visible: !document.querySelector("#survival-banner").classList.contains("hidden"),
+    dd: document.querySelector("#survival-dd").textContent,
+  }));
+  if (!survBanner.visible || !survBanner.dd.includes("DD"))
+    problems.push(`Överlevnadsbannern saknas: ${JSON.stringify(survBanner)}`);
+  // Två Avstå i rad ska låsa #btn-pass på runda 3 och uppdatera survivalBest utan att skriva state.days.
+  for (let i = 0; i < 2; i++) {
+    await survPage.waitForSelector("#controls:not(.hidden) #btn-pass:not(:disabled)", { timeout: 10000 });
+    await survPage.click("#btn-pass");
+    await survPage.waitForSelector("#round-result:not(.hidden)", { timeout: 10000 });
+    await survPage.click("#btn-next");
+  }
+  await survPage.waitForSelector("#controls:not(.hidden) #btn-long:not(:disabled)", { timeout: 10000 });
+  const survAfter2Pass = await survPage.evaluate(() => {
+    const st = JSON.parse(localStorage.getItem("chartle-v4") || "{}");
+    return {
+      passDisabled: document.querySelector("#btn-pass").disabled,
+      longDisabled: document.querySelector("#btn-long").disabled,
+      survivalBest: st.survivalBest,
+      days: Object.keys(st.days || {}),
+    };
+  });
+  log("12. Överlevnad efter 2 Avstå:", JSON.stringify(survAfter2Pass));
+  if (!survAfter2Pass.passDisabled || survAfter2Pass.longDisabled ||
+      survAfter2Pass.survivalBest?.rounds !== 2 || survAfter2Pass.days.length !== 0)
+    problems.push(`Överlevnadslägets Avstå-spärr eller isolering brast: ${JSON.stringify(survAfter2Pass)}`);
+  await survCtx.close();
 
   await browser.close();
 
