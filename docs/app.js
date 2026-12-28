@@ -363,7 +363,7 @@ function updateOnboarding() {
 }
 
 function updateModeNav() {
-  $("btn-mode-practice")?.classList.toggle("is-active", mode === "practice");
+  $("btn-try")?.classList.toggle("is-active", mode === "practice");
   $("btn-mode-survival")?.classList.toggle("is-active", mode === "survival");
   $("btn-mode-duel")?.classList.toggle("is-active", mode === "duel");
 }
@@ -471,7 +471,6 @@ function updateHeader() {
   );
 
   $("tagline").classList.toggle("hidden", !isDaily);
-  $("btn-try").classList.toggle("hidden", !isDaily || d.rounds.length > 0 || isPlaying);
   updateOnboarding();
   updateModeBanners();
 }
@@ -1518,13 +1517,15 @@ function renderStats() {
   rankCard.classList.remove("hidden");
 
   // Exakt 6 .stat-tile-rutor (E2E-kontrakt)
+  const liveStreak = currentStreak();
+  const longestStreak = Math.max(s.maxStreak, liveStreak);
   const tiles = [
     ["Spelade dagar", String(s.days), null],
     ["Positiva dagar", `${s.positivePct}%`, null],
     ["Snitt per dag", fmtR(s.avgR), s.avgR],
     ["Bästa dag", fmtR(s.bestDay), s.bestDay],
-    ["Nuvarande streak", `🔥 ${currentStreak()}`, null],
-    ["Längsta streak", `🔥 ${s.maxStreak}`, null],
+    ["Nuvarande streak", `🔥 ${liveStreak}`, null],
+    ["Längsta streak", `🔥 ${longestStreak}`, null],
   ];
   const tileBox = $("stats-tiles");
   tileBox.replaceChildren();
@@ -2090,7 +2091,6 @@ window.addEventListener("popstate", () => {
 
 $("btn-try").addEventListener("click", randomPractice);
 $("btn-practice").addEventListener("click", randomPractice);
-$("btn-mode-practice").addEventListener("click", randomPractice);
 $("btn-duel-create").addEventListener("click", () => startNewDuel(true));
 $("btn-mode-duel").addEventListener("click", () => startNewDuel(true));
 $("btn-survival-start").addEventListener("click", () => enterSurvival(true));

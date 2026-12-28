@@ -859,10 +859,15 @@
   function statsFromDays(days, roundsPerDay = ROUNDS) {
     const stats = emptyStats();
     const keys = Object.keys(days || {}).map(Number).sort((a, b) => a - b);
+    let streak = 0;
+    let prevKey = null;
     for (const key of keys) {
       const day = days[key];
       if (day && Array.isArray(day.rounds) && day.rounds.length >= roundsPerDay) {
-        recordDay(stats, day.rounds, 0);
+        const total = dayR(day);
+        streak = total >= 0 ? (prevKey === key - 1 ? streak + 1 : 1) : 0;
+        prevKey = key;
+        recordDay(stats, day.rounds, streak);
       }
     }
     return stats;
@@ -1111,7 +1116,7 @@
       {
         id: "cap_hit",
         icon: "cap",
-        title: "Takräff",
+        title: "Takträff",
         desc: "Slå i poängtaket (+10.0R) på en runda",
         check: bestRound >= MAX_R,
       },

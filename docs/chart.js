@@ -246,12 +246,12 @@
     if (Math.abs(value) >= 100 || Math.abs(value - Math.round(value)) < 1e-6) {
       return String(Math.round(value));
     }
-    return value.toFixed(1).replace(".", ",");
+    return value.toFixed(1);
   }
 
   function formatNum(value) {
     if (!Number.isFinite(value)) return "";
-    return value.toFixed(1).replace(".", ",");
+    return value.toFixed(1);
   }
 
   function centsR(value) {
@@ -580,7 +580,19 @@
       "stroke-width": 1,
     }));
 
-    // Prisrutnät och högerställda prisetiketter (hoppar över etiketter som krockar med 100-piller).
+    // Prisrutnät och högerställda prisetiketter (hoppar över etiketter som krockar med 100- eller exit-piller).
+    const entryPillCenterY = (entryY >= priceTop && entryY <= priceTop + priceH)
+      ? Math.max(priceTop + 8, Math.min(priceTop + priceH - 8, entryY))
+      : null;
+    const hasVisibleExitPill = Boolean(
+      outcome && choice !== "pass" &&
+      Number.isInteger(outcome.exitIndex) && Number.isFinite(outcome.exitPrice) &&
+      n > outcome.exitIndex
+    );
+    const exitPillCenterY = hasVisibleExitPill
+      ? Math.max(priceTop + 8, Math.min(priceTop + priceH - 8, yPrice(outcome.exitPrice)))
+      : null;
+
     let lastTickY = Infinity;
     for (const tick of ticks) {
       if (tick <= 0) continue;
@@ -597,7 +609,9 @@
         stroke: colors.grid,
         "stroke-width": 1,
       }));
-      if (Math.abs(y - entryY) >= 13) {
+      const clearOfEntry = entryPillCenterY === null || Math.abs(y - entryPillCenterY) >= 15;
+      const clearOfExit = exitPillCenterY === null || Math.abs(y - exitPillCenterY) >= 15;
+      if (clearOfEntry && clearOfExit) {
         svg.appendChild(svgEl("text", {
           x: (axisX + 6).toFixed(1),
           y: (y + 3.5).toFixed(1),
@@ -1770,7 +1784,7 @@
         const vVal = puzzle.v[clamped];
         const vAvg = volMa[clamped];
         const volPart = vAvg && vAvg > 0
-          ? ` V ${(vVal / vAvg).toFixed(1).replace(".", ",")}×`
+          ? ` V ${(vVal / vAvg).toFixed(1)}×`
           : ` V ${Math.round(vVal)}`;
         const liveTradePart = excursion && clamped >= puzzle.visible && choice !== "pass"
           ? ` · ${formatRCompact(excursion.dailyR[clamped - puzzle.visible])}`

@@ -200,8 +200,6 @@
       </section>
     </div>
 
-    <button id="btn-try" class="text-button hidden" type="button">Prova en övningsrunda</button>
-
     <!-- aria-live: skärmläsare får annars ingenting när facit dyker upp, eftersom
          resultatet ersätter innehåll i stället för att flytta fokus. -->
     <section id="round-result" class="hidden" aria-live="polite">
@@ -282,7 +280,7 @@
     </section>
 
     <nav id="mode-links" class="mode-links" aria-label="Fler spellägen">
-      <button id="btn-mode-practice" class="mode-pill" type="button">Övningsläge</button>
+      <button id="btn-try" class="mode-pill" type="button">Övningsläge</button>
       <button id="btn-mode-survival" class="mode-pill" type="button">Överlevnad</button>
       <button id="btn-mode-duel" class="mode-pill" type="button">Utmana vän</button>
     </nav>
@@ -399,7 +397,7 @@
       </div>
 
       <div class="help-diagram" aria-label="Exempel på Long vid 100 med 5 procent stopp: stopp vid 95 ger minus 1R, uppgång till 105 ger plus 1R och 110 ger plus 2R">
-        <svg class="help-diagram-svg" viewBox="0 0 380 124" width="380" height="124" aria-hidden="true">
+        <svg class="help-diagram-svg" viewBox="0 0 432 124" width="432" height="124" aria-hidden="true">
           <rect class="hd-target-zone" x="200" y="16" width="144" height="58" rx="3"/>
           <rect class="hd-risk-zone" x="200" y="74" width="144" height="29" rx="3"/>
           <line class="hd-divider" x1="200" y1="10" x2="200" y2="112" stroke-width="1" stroke-dasharray="3 3"/>
@@ -411,10 +409,10 @@
           <polyline class="hd-fwd-path" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" points="200,74 224,68 248,54 274,58 302,38 334,18"/>
           <circle class="hd-entry-dot" cx="200" cy="74" r="3.5"/>
           <polygon class="hd-exit-diamond" points="334,12 340,18 334,24 328,18"/>
-          <text class="hd-label hd-label-up" x="349" y="20">110 (+2R)</text>
-          <text class="hd-label hd-label-up" x="349" y="49">105 (+1R)</text>
-          <text class="hd-label hd-label-entry" x="349" y="78">100 Entry</text>
-          <text class="hd-label hd-label-down" x="349" y="107">95 (−1R)</text>
+          <text class="hd-label hd-label-up" x="352" y="20">110 (+2R)</text>
+          <text class="hd-label hd-label-up" x="352" y="49">105 (+1R)</text>
+          <text class="hd-label hd-label-entry" x="352" y="78">100 Entry</text>
+          <text class="hd-label hd-label-down" x="352" y="107">95 (−1R)</text>
           <text class="hd-caption" x="112" y="116" text-anchor="middle">60 synliga dagar</text>
           <text class="hd-caption" x="272" y="116" text-anchor="middle">10 dagars utfall (Long 5%)</text>
         </svg>

@@ -142,7 +142,7 @@ body {
   font-family: var(--font-sans);
   max-width: 840px;
   margin: 0 auto;
-  padding: 10px 18px 28px;
+  padding: 8px 18px 24px;
   min-height: 100vh;
   -webkit-font-smoothing: antialiased;
   overflow-x: clip;
@@ -177,8 +177,8 @@ header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 4px 0 10px;
-  margin-bottom: 8px;
+  padding: 2px 0 8px;
+  margin-bottom: 6px;
   border-bottom: 1px solid var(--border);
   gap: 8px;
 }
@@ -414,11 +414,11 @@ body.theme-light #btn-theme .icon-moon { display: block; }
   border: 1px solid var(--border);
   border-left: 3px solid var(--accent);
   border-radius: 8px;
-  padding: 8px 12px;
-  margin-bottom: 8px;
+  padding: 6px 12px;
+  margin-bottom: 6px;
   color: var(--text-secondary);
   font-size: 0.83rem;
-  line-height: 1.4;
+  line-height: 1.38;
 }
 
 #save-notice { border-left-color: var(--red); }
@@ -580,7 +580,7 @@ body.theme-light #btn-theme .icon-moon { display: block; }
 
 #chart {
   width: 100%;
-  height: 360px;
+  height: 348px;
   border: 1px solid var(--border);
   border-top: none;
   border-radius: 0 0 10px 10px;
@@ -1040,11 +1040,11 @@ body.theme-light #btn-theme .icon-moon { display: block; }
 
 #round-result,
 #day-summary {
-  margin-top: 9px;
+  margin-top: 8px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 11px 14px;
+  padding: 10px 14px;
   text-align: center;
   box-shadow: var(--shadow-sm);
   animation: cardReveal 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
@@ -1073,7 +1073,7 @@ body.theme-light #btn-theme .icon-moon { display: block; }
   justify-content: center;
   flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
 }
 
 .result-top:not(:has(:not(.hidden))) {
@@ -2112,11 +2112,16 @@ footer {
   color: var(--muted);
 }
 
-.help-step strong {
+.help-step > strong {
   display: block;
   color: var(--text);
   font-size: 0.82rem;
   margin-bottom: 3px;
+}
+
+.help-step p strong {
+  color: var(--text);
+  font-weight: 700;
 }
 
 .help-step-num {
@@ -2236,13 +2241,23 @@ footer {
   }
 
   header {
-    padding: 2px 0 8px;
-    gap: 6px;
+    flex-wrap: wrap;
+    padding: 4px 0 8px;
+    row-gap: 6px;
+    column-gap: 8px;
+  }
+
+  .brand-group {
+    flex: 1 1 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
   }
 
   h1 {
-    font-size: 1.06rem;
-    gap: 5px;
+    font-size: 1.12rem;
+    gap: 6px;
+    white-space: nowrap;
   }
 
   .brand-mark {
@@ -2251,18 +2266,24 @@ footer {
   }
 
   #header-stats {
-    gap: 4px;
+    width: 100%;
+    gap: 5px;
+    justify-content: flex-end;
+  }
+
+  #streak {
+    margin-right: auto;
   }
 
   .stat-pill {
-    padding: 3px 6px;
-    font-size: 0.78rem;
+    padding: 4px 8px;
+    font-size: 0.8rem;
   }
 
   .icon-btn {
-    min-width: 34px;
+    min-width: 36px;
     min-height: 36px;
-    padding: 5px;
+    padding: 6px;
   }
 
   #tagline {

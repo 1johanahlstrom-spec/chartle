@@ -402,6 +402,25 @@ test("migrering från v2 räknar bara dagar som spelats klart", () => {
   assert.strictEqual(stats.sumR, 0);
   assert.strictEqual(stats.bestDay, 5);
   assert.strictEqual(stats.positiveDays, 1);
+  assert.strictEqual(stats.maxStreak, 1);
+});
+
+test("statsFromDays och recomputeStats räknar maxStreak över på varandra följande positiva dagar", () => {
+  const days = {
+    1: { rounds: makeDay([1, 0, 0, 0, 0]) },         // +1R → streak 1
+    2: { rounds: makeDay([0, 0, 0, 0, 0]) },         // 0R  → streak 2
+    3: { rounds: makeDay([2, 0, 0, 0, 0]) },         // +2R → streak 3
+    4: { rounds: makeDay([-1, 0, 0, 0, 0]) },        // -1R → streak 0
+    5: { rounds: makeDay([1, 0, 0, 0, 0]) },         // +1R → streak 1
+    7: { rounds: makeDay([1, 0, 0, 0, 0]) },         // lucka (dag 6 saknas) → streak 1
+  };
+  const stats = game.recomputeStats(days, ROUNDS);
+  assert.strictEqual(stats.days, 6);
+  assert.strictEqual(stats.positiveDays, 5);
+  assert.strictEqual(stats.maxStreak, 3);
+  const badges = game.evaluateBadges(game.emptyState());
+  const capBadge = badges.find((b) => b.id === "cap_hit");
+  assert.strictEqual(capBadge?.title, "Takträff");
 });
 
 test("migrering utan sparade dagar ger tom men giltig statistik", () => {
